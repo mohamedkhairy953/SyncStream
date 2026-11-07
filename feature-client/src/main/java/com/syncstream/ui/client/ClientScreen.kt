@@ -325,6 +325,28 @@ fun ClientScreen(viewModel: ClientViewModel, onLeave: () -> Unit) {
         },
         bottomBar = {
             if (!live) return@PlayerOverlayScaffold
+            if (playhead.itemCount > 1) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = SyncSpacing.xs),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    if (playhead.slideshow) {
+                        StatusPill(
+                            text = "Slideshow · ${playhead.itemIndex + 1} / ${playhead.itemCount}",
+                            tone = StatusTone.Success,
+                        )
+                    } else {
+                        PageControls(
+                            page = playhead.itemIndex,
+                            pageCount = playhead.itemCount,
+                            onPrevious = { onControl(); viewModel.previousItem() },
+                            onNext = { onControl(); viewModel.nextItem() },
+                            label = "item",
+                        )
+                    }
+                }
+            }
             if (isTimedMedia) {
                 val position = rememberTickedPosition(playhead)
                 SeekBar(

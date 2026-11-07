@@ -18,9 +18,14 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Repeat
+import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.CircularProgressIndicator
@@ -102,7 +107,12 @@ fun MasterPlayerScreen(
     val selectedBitmap by viewModel.selectedBitmap.collectAsStateWithLifecycle()
     val mediaPage by viewModel.mediaPage.collectAsStateWithLifecycle()
     val mediaPageCount by viewModel.mediaPageCount.collectAsStateWithLifecycle()
+    val playlist by viewModel.playlist.collectAsStateWithLifecycle()
+    val itemIndex by viewModel.itemIndex.collectAsStateWithLifecycle()
+    val loopPlaylist by viewModel.loopPlaylist.collectAsStateWithLifecycle()
+    val slideshow by viewModel.slideshow.collectAsStateWithLifecycle()
     val isTimedMedia = MediaKinds.isTimed(playback.kind)
+    val hasPlaylist = playlist.size > 1
 
     // Pinch-zoom/pan state for photos and PDF pages; a new item or page starts unzoomed.
     var zoom by remember(selectedName, mediaPage) { mutableFloatStateOf(1f) }
@@ -330,6 +340,15 @@ fun MasterPlayerScreen(
             GuestAvatarRow(clients.map { it.deviceName })
         },
         bottomBar = {
+            if (hasPlaylist) {
+                PlaylistStrip(
+                    items = playlist,
+                    activeIndex = itemIndex,
+                    onSelect = { idx -> overlay.poke(); viewModel.showItem(idx) },
+                    onPrevious = { overlay.poke(); viewModel.previousItem() },
+                    onNext = { overlay.poke(); viewModel.nextItem() },
+                )
+            }
             if (isTimedMedia) {
                 SeekBar(
                     positionMs = ticked,
@@ -345,10 +364,19 @@ fun MasterPlayerScreen(
                     extra = {
                         IconButton(onClick = { overlay.poke(); viewModel.setLoop(!loop) }) {
                             Icon(
-                                Icons.Filled.Repeat,
-                                contentDescription = "Loop",
+                                if (hasPlaylist) Icons.Filled.RepeatOne else Icons.Filled.Repeat,
+                                contentDescription = if (hasPlaylist) "Loop item" else "Loop",
                                 tint = if (loop) MaterialTheme.colorScheme.primary else SyncTheme.colors.onScrim,
                             )
+                        }
+                        if (hasPlaylist) {
+                            IconButton(onClick = { overlay.poke(); viewModel.setLoopPlaylist(!loopPlaylist) }) {
+                                Icon(
+                                    Icons.Filled.Repeat,
+                                    contentDescription = "Loop playlist",
+                                    tint = if (loopPlaylist) MaterialTheme.colorScheme.primary else SyncTheme.colors.onScrim,
+                                )
+                            }
                         }
                         SpeedMenu(speed, onSetSpeed = { overlay.poke(); viewModel.setSpeed(it) })
                         IconButton(onClick = { overlay.poke(); onBack() }) {
@@ -374,12 +402,28 @@ fun MasterPlayerScreen(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f).padding(end = SyncSpacing.m),
                     )
+                    if (playback.kind == MediaKinds.IMAGE && hasPlaylist) {
+                        StatusPill(
+                            text = if (slideshow) "Pause slideshow" else "Slideshow",
+                            tone = if (slideshow) StatusTone.Success else StatusTone.Neutral,
+                            icon = if (slideshow) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                            onClick = { overlay.poke(); viewModel.setSlideshow(!slideshow) },
+                        )
+                        IconButton(onClick = { overlay.poke(); viewModel.setLoopPlaylist(!loopPlaylist) }) {
+                            Icon(
+                                Icons.Filled.Repeat,
+                                contentDescription = "Loop playlist",
+                                tint = if (loopPlaylist) MaterialTheme.colorScheme.primary else SyncTheme.colors.onScrim,
+                            )
+                        }
+                    }
                     if (playback.kind == MediaKinds.PDF && mediaPageCount > 0) {
                         PageControls(
                             page = mediaPage,
                             pageCount = mediaPageCount,
                             onPrevious = { overlay.poke(); viewModel.previousPage() },
                             onNext = { overlay.poke(); viewModel.nextPage() },
+                            label = "page",
                         )
                     }
                     IconButton(onClick = { overlay.poke(); onBack() }) {
@@ -404,5 +448,40 @@ fun MasterPlayerScreen(
             onEndRoom = { showInvite = false; onEndRoom() },
             onDismiss = { showInvite = false },
         )
+    }
+}
+
+@Composable
+private fun PlaylistStrip(
+    items: List<com.syncstream.core.SharedItem>,
+    activeIndex: Int,
+    onSelect: (Int) -> Unit,
+    onPrevious: () -> Unit,
+    onNext: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(bottom = SyncSpacing.s),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        PageControls(
+            page = activeIndex,
+            pageCount = items.size,
+            onPrevious = onPrevious,
+            onNext = onNext,
+            label = "item",
+        )
+        LazyRow(
+            modifier = Modifier.weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(SyncSpacing.s),
+        ) {
+            itemsIndexed(items, key = { _, it -> it.id }) { index, item ->
+                StatusPill(
+                    text = item.title,
+                    tone = if (index == activeIndex) StatusTone.Success else StatusTone.Neutral,
+                    icon = MediaKinds.icon(item.kind),
+                    onClick = { onSelect(index) },
+                )
+            }
+        }
     }
 }

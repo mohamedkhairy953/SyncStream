@@ -27,11 +27,14 @@ devices (the **clients**), keeping every screen's playhead and audio frame-align
   the `audio` DataChannel; clients play it back scheduled against the synced clock (muted by
   default).
 - **Other content** — the heartbeat names what the room is showing (`mediaKind`: video, audio,
-  image, pdf or file, plus a title, a payload id, the PDF page and the size). Photos, PDFs and
-  files are *not* re-encoded through the video pipeline: guests fetch the original from the
-  master's own HTTP endpoint (`GET /media` on the signaling port, PIN-gated, resumable with
-  `Range`) and render it locally. Audio reuses the PCM channel with no video track; a PDF page
-  flip is a `ShowPage` command on `cmd` that the heartbeat repeats for late joiners.
+  image, pdf or file, plus a title, a payload id, the PDF page, the size, the playlist index/count/version,
+  and whether a photo slideshow is active). Photos, PDFs and files are *not* re-encoded through the
+  video pipeline: guests fetch the original from the master's own HTTP endpoint (`GET /media?id=` on
+  the signaling port, PIN-gated, resumable with `Range`; plain HTTP, so the app opts into
+  `usesCleartextTraffic`) and render it locally, prefetching the next
+  item in a playlist (`GET /playlist`) while evicting stale cached items. Audio reuses the PCM channel
+  with no video track; a PDF page flip is a `ShowPage` command on `cmd` and a playlist item switch is
+  a `ShowItem` command, both repeated on the heartbeat for late joiners.
 
 ## Module architecture
 
@@ -51,14 +54,14 @@ plugins, and the dependency direction is acyclic (enforced by the module graph).
 ── capability libraries ──
 :webrtc      WebRtcCore, peer managers, ExoSurfaceVideoSource, RtcConfigs   → :core
 :player      MasterPlayerController, PcmTapProcessor                        → :webrtc, :core
-:signaling   Ktor server/client (+ GET /media payloads), ClientFsm, ClientRegistry, SignalMessage → :core
+:signaling   Ktor server/client (+ GET /media & GET /playlist), ClientFsm, ClientRegistry, SignalMessage → :core
 :sync        ClockSync, SyncEngine, AudioStreamer, AudioReceiver            (standalone)
 :discovery   NsdAdvertiser, NsdDiscoverer                                   (standalone)
 
 ── foundation ──
 :design      design system: theme tokens + shared Compose components      (no project deps)
 :core        AppContainer (EglBase/PeerConnectionFactory/scope/Json), PeerState, JoinLink,
-             formatByteSize, renderPdfPage
+             SharedItem, formatByteSize, renderPdfPage
 ```
 
 - `:core` owns the only app-scoped singletons (`EglBase`, `PeerConnectionFactory`), created once
@@ -84,27 +87,33 @@ plugins, and the dependency direction is acyclic (enforced by the module graph).
 
 Run the app on two or more devices on the same network.
 
-- **Host:** on Home tap **Host a room**, then **pick media** — a **Video**, **Audio** track,
-  **Photo**, **PDF** or any **File** from the device (or choose from recents). The room is
-  live straight away. A picked video or song loads **paused** at the start (a video's first
+- **Host:** on Home tap **Host a room**, then **Add media** — one picker, any file type: select one
+  or up to 50 videos, audio tracks, photos, PDFs and other files **in a single selection** (or
+  choose from recents). Each item is presented by its own type, so a playlist can mix a video with
+  photos and a PDF. The room is live straight away. A picked video or song loads **paused** at the start (a video's first
   frame is already streamed to guests); the host starts it for everyone with **Play for
-  everyone** or the play button. A photo or PDF shows immediately on every screen (pinch to
-  zoom; PDF pages turn for everyone with the page arrows), and a file starts transferring to
-  every guest. The **invite sheet** opens automatically while no guest has joined, showing the
-  4-digit **room code**, the join QR and the guest list, with **Play for everyone** and **End
-  room**. Backing out of the full-screen player returns to the picker with the room still live;
-  **End room** stops hosting and returns to Home.
+  everyone** or the play button, and multi-item video/audio playlists auto-advance to the next item
+  when one finishes (with per-item and whole-playlist loop toggles). A photo or PDF shows
+  immediately on every screen (pinch to zoom; PDF pages turn for everyone with the page arrows;
+  multi-photo playlists offer a **Slideshow** timer that runs across consecutive photos), and a
+  file starts transferring to every guest. When multiple items are shared, a playlist strip lets the host or any guest jump between
+  items. The **invite sheet** opens automatically while no guest has joined, showing the 4-digit
+  **room code**, the join QR and the guest list, with **Play for everyone** and **End room**.
+  Backing out of the full-screen player returns to the picker with the room still live; **End room**
+  stops hosting and returns to Home.
 - **Guest:** Home lists **Rooms nearby** live. Tap one and type its 4-digit code; or tap **Enter
   code** to try the code against every room on the network; or tap **Scan QR** (hidden when the
   device has no camera). If that fails, **Trouble connecting?** takes a `host:port:pin` string.
 - **Watching:** the guest watch screen shows a **Synced** pill, a sound toggle (muted by default)
-  and auto-hiding transport controls with a speed menu. Everyone can control playback for all
-  participants; playback stays frame-aligned to the host and the screen stays awake while playing.
-  If the host's player pauses on its own (a call or other media taking audio focus, headphones
-  unplugged, a media button), guests pause with it. For a photo or PDF the guest downloads the
-  original from the host (progress shown), views it full-quality with pinch-zoom, and can turn
-  PDF pages for the room; a shared file shows its name and size while it arrives and then offers
-  **Save to device** (Downloads). Late joiners land on the current item and page.
+  and auto-hiding transport controls with a speed menu. Everyone can control playback and switch
+  playlist items for all participants (unless a photo slideshow is running); playback stays
+  frame-aligned to the host and the screen stays awake while playing. If the host's player pauses
+  on its own (a call or other media taking audio focus, headphones unplugged, a media button),
+  guests pause with it. For a photo or PDF the guest downloads the original from the host (progress
+  shown, with the next playlist item prefetched in the background), views it full-quality with
+  pinch-zoom, and can turn PDF pages for the room; a shared file shows its name and size while it
+  arrives and then offers **Save to device** (Downloads). Late joiners land on the current item and
+  page.
 
 > Works over any shared LAN — including one phone's own **Wi-Fi hotspot** with no internet (the
 > master can host the hotspot itself). All media stays on the local network via host ICE candidates

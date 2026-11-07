@@ -61,6 +61,9 @@ object JoinLink {
 
 ### Shared helpers
 ```kotlin
+@Serializable
+data class SharedItem(val id: String, val kind: String, val title: String, val size: Long = -1L)
+
 fun formatByteSize(bytes: Long): String   // "512 B", "3.4 KB", "12.0 MB"; "–" for negative/unknown
 // 0-based page of a PdfRenderer onto a white ARGB bitmap, longest side ≤ maxDim. Caller holds
 // the lock (PdfRenderer: one open page at a time, not thread-safe). Null when out of range/fails.
@@ -189,8 +192,11 @@ suspend fun sendOffer(sessionId: String, sdp: String)
 suspend fun sendIce(sessionId: String, sdpMid: String?, sdpMLineIndex: Int, candidate: String)
 suspend fun sendBye(sessionId: String, reason: String?)
 
-// Payload served at GET /media (photos, PDFs, generic files). Set by the service on every pick.
+// Payloads served at GET /media (photos, PDFs, generic files) and playlist served at GET /playlist.
 @Volatile var currentMedia: MediaPayload?
+fun registerMedia(payload: MediaPayload)
+fun clearMedia()
+@Volatile var currentPlaylist: List<SharedItem>
 ```
 ```kotlin
 // Streamed from a fresh InputStream per request, so several guests can download concurrently
@@ -203,10 +209,13 @@ Behavior: validates `Hello.pin` == `pin`; wrong PIN -> `Bye("bad pin")` + close.
 `SignalJson` for (de)serialization.
 
 `GET /media?pin=<pin>&id=<mediaId>[&sessionId=<id>]` on the same port: authorised by the PIN or
-a live session id (else 403); 404 when nothing is shared or `id` ≠ `currentMedia.id`. Responds
+a live session id (else 403); looks `id` up in the registered media map (falling back to `currentMedia` when `id` is omitted; 404 when unknown). Responds
 with `Content-Type`, `Content-Disposition: inline; filename=…`, `Accept-Ranges: bytes` and, when
 the size is known, `Content-Length`. A single `Range: bytes=start-[end]` is honoured with 206 +
 `Content-Range` (416 past the end); multi-range or unknown-size requests get the full body.
+
+`GET /playlist?pin=<pin>[&sessionId=<id>]`: authorised the same way; responds with `currentPlaylist`
+encoded as JSON (`List<SharedItem>`).
 
 ### `SignalingClient`
 ```kotlin
@@ -240,6 +249,7 @@ suspend fun sendIce(sdpMid: String?, sdpMLineIndex: Int, candidate: String)
 // Range request (206) or restarted (200). True once the whole payload is in destFile.
 suspend fun downloadMedia(mediaId: String, destFile: File,
     onProgress: (bytesRead: Long, totalBytes: Long) -> Unit = { _, _ -> }): Boolean
+suspend fun fetchPlaylist(): List<SharedItem>?
 
 val connection: StateFlow<ConnectionState>   // Disconnected | Connecting | Connected(sessionId) | Rejected(reason)
 ```
@@ -452,15 +462,16 @@ Behavior: keep 5 lowest-RTT of each burst, take median; `rtt = t2 - t0`,
 
 ### `SyncEngine`
 ```kotlin
-// Master: broadcasts Play/Pause/Seek/ShowPage/End + a State heartbeat (every 1s) on "cmd".
-//   Also observes incoming client requests (PlayReq/PauseReq/SeekReq/SpeedReq/PageReq) and
+// Master: broadcasts Play/Pause/Seek/ShowPage/ShowItem/End + a State heartbeat (every 1s) on "cmd".
+//   Also observes incoming client requests (PlayReq/PauseReq/SeekReq/SpeedReq/PageReq/ItemReq) and
 //   forwards them to Callbacks.
 // Client: consumes commands and computes the displayed playhead using ClockSync.offset.
-//   Can also send playback/page requests back to the master on the same channel.
+//   Can also send playback/page/item requests back to the master on the same channel.
 // State carries the presentation: mediaKind ("video" | "audio" | "image" | "pdf" | "file"),
 //   mediaTitle, mediaId (payload at GET /media), mediaPage/mediaPageCount (0-based PDF page;
-//   0/0 when not paged) and mediaSize (bytes, -1 unknown). All additive with defaults — old
-//   clients ignore them via ignoreUnknownKeys. See docs/plan-shareable-content.md.
+//   0/0 when not paged), mediaSize (bytes, -1 unknown), itemIndex/itemCount/playlistVersion
+//   (playlist index/size/version) and slideshow (photo slideshow active). All additive with
+//   defaults — old clients ignore them via ignoreUnknownKeys. See docs/plan-shareable-content.md.
 class SyncEngine(private val scope: CoroutineScope)
 
 interface Callbacks {
@@ -469,6 +480,7 @@ interface Callbacks {
     fun onClientSeek(positionMs: Long)
     fun onClientSpeed(speed: Float)
     fun onClientPage(page: Int) {}        // default no-op
+    fun onClientItem(index: Int) {}       // default no-op
 }
 
 fun setMasterCallbacks(callbacks: Callbacks?)
@@ -481,8 +493,11 @@ fun broadcastPause(positionMs: Long)
 fun broadcastSeek(positionMs: Long)
 fun broadcastState(playing: Boolean, positionMs: Long, durationMs: Long, speed: Float = 1f,
     mediaKind: String = "video", mediaTitle: String? = null, mediaId: String? = null,
-    mediaPage: Int = 0, mediaPageCount: Int = 0, mediaSize: Long = -1L)   // heartbeat caller every 1s
+    mediaPage: Int = 0, mediaPageCount: Int = 0, mediaSize: Long = -1L,
+    itemIndex: Int = 0, itemCount: Int = 1, playlistVersion: Int = 0,
+    slideshow: Boolean = false)   // heartbeat caller every 1s
 fun broadcastShowPage(page: Int)           // immediate page flip; the heartbeat repeats it
+fun broadcastShowItem(index: Int)          // immediate playlist item switch; the heartbeat repeats it
 fun broadcastEnd()
 
 // ---- Client side ----
@@ -493,6 +508,7 @@ fun sendPauseRequest(positionMs: Long)        // client -> master: request pause
 fun sendSeekRequest(positionMs: Long)         // client -> master: request seek
 fun sendSpeedRequest(speed: Float)            // client -> master: request speed
 fun sendPageRequest(page: Int)                // client -> master: request PDF page
+fun sendItemRequest(index: Int)               // client -> master: request playlist item
 ```
 ```kotlin
 data class PlayheadInfo(
@@ -506,6 +522,10 @@ data class PlayheadInfo(
     val mediaPage: Int = 0,             // mirrors State.mediaPage (ShowPage updates it at once)
     val mediaPageCount: Int = 0,
     val mediaSize: Long = -1L,
+    val itemIndex: Int = 0,
+    val itemCount: Int = 1,
+    val playlistVersion: Int = 0,
+    val slideshow: Boolean = false,
 )
 ```
 Client playhead = `state.positionMs + (if playing) (clientNow + offset - state.masterClockMs)`,
@@ -565,13 +585,20 @@ class MasterStreamingService : LifecycleService() {
     val notificationsDenied: StateFlow<Boolean>
     val mediaPage: StateFlow<Int>                 // current 0-based PDF page (0 otherwise)
     val mediaPageCount: StateFlow<Int>            // PDF page count (0 otherwise)
+    val playlist: StateFlow<List<SharedItem>>     // shared items (1..50)
+    val itemIndex: StateFlow<Int>                 // 0-based active item in playlist
+    val loopPlaylist: StateFlow<Boolean>          // wrap playlist to index 0 on end / slideshow
+    val slideshow: StateFlow<Boolean>             // true while photo slideshow timer is running
 
     // ---- Commands from UI ----
-    fun setMediaUri(uri: Uri, kind: String = "video", title: String? = null)   // load paused at 0 + broadcast Seek(0); goes live first if stopped; kind/title/id/size/page ride the State heartbeat
+    fun setMediaUri(uri: Uri, kind: String = "video", title: String? = null)   // load single-item playlist paused at 0
+    fun setPlaylist(uris: List<Uri>, kinds: List<String>, titles: List<String?> = emptyList()) // register up to 50 items (kinds[i] = kind of uris[i], may mix), showItem(0)
+    fun showItem(index: Int, autoPlay: Boolean = false) // switch active item in playlist + broadcast ShowItem + State
     fun showPage(page: Int)                       // PDF only: clamp, update mediaPage, broadcast ShowPage
     fun startStreaming()                          // start FGS, NSD register, Ktor start, wakelocks; no-op once live
     fun play(); fun pause(); fun seekTo(positionMs: Long)   // main thread
-    fun setLoop(enabled: Boolean); fun setSpeed(speed: Float)
+    fun setLoop(enabled: Boolean); fun setLoopPlaylist(enabled: Boolean); fun setSpeed(speed: Float)
+    fun setSlideshow(enabled: Boolean, intervalMs: Long = 5_000L)   // photos only; stops when it lands on a non-photo item
     fun stopStreaming()                           // teardown in strict reverse order (see below)
 }
 ```
@@ -579,7 +606,10 @@ Every pick publishes a `MediaPayload` (id = hash of the uri, name/mime/size from
 `ContentResolver`, a fresh `openInputStream` per request) as `SignalingServer.currentMedia`, so
 guests fetch photos, PDFs and files from `GET /media` at original quality; `:webrtc` carries only
 video. Non-timed kinds clear the player (no video frames are streamed). A guest `PageReq` lands in
-`showPage` on the main thread.
+`showPage` on the main thread. A playlist may mix kinds: the heartbeat's `mediaKind`, the player
+load and the PDF page count always follow the **active item's** kind. Auto-advance after a timed
+item ends moves to the next item whatever its kind (a photo/PDF/file then stays shown until someone
+navigates); the photo slideshow advances only across photos and stops on a non-photo item.
 Teardown order (strict): NSD unregister -> `Bye` to all -> close DataChannels -> `pc.close()`
 each -> stop Ktor -> `player.release()` -> `videoSource.release()`. EglBase + factory stay
 app-scoped (never released here). Wires: `SignalingServer.Callbacks` -> `MasterPeerManager`;
@@ -661,13 +691,15 @@ enum class StatusTone { Neutral, Success, Warning }
 @Composable fun VideoThumbnail(title: String, thumbnail: ImageBitmap?, onClick: () -> Unit, modifier: Modifier = Modifier,
     icon: ImageVector = Icons.Filled.Movie)   // icon shown when there is no thumbnail (pass MediaKinds.icon(kind))
 @Composable fun PageControls(page: Int /* 0-based */, pageCount: Int, onPrevious: () -> Unit, onNext: () -> Unit,
-    modifier: Modifier = Modifier)            // "n / total" with prev/next, disabled at the ends
+    modifier: Modifier = Modifier, label: String = "page") // "n / total" with prev/next, disabled at the ends
 
 object MediaKinds {   // presentation kinds carried as `mediaKind` (VIDEO, AUDIO, IMAGE, PDF, FILE)
+    val ALL_MIME_TYPES: Array<String>         // arrayOf("*/*") — the single any-type picker filter
     fun isTimed(kind: String): Boolean        // video/audio
     fun icon(kind: String): ImageVector
     fun noun(kind: String): String            // "video", "song", "photo", "PDF", "file"
-    fun mimeTypes(kind: String): Array<String>   // for ActivityResultContracts.OpenDocument
+    fun kindForMime(mime: String?): String    // video/* -> VIDEO, audio/* -> AUDIO, image/* -> IMAGE, application/pdf -> PDF, else FILE
+    fun mimeTypes(kind: String): Array<String>   // per-kind filter for ActivityResultContracts.OpenDocument
 }
 
 @Composable fun SeekBar(positionMs: Long, durationMs: Long, onSeek: (Long) -> Unit, modifier: Modifier = Modifier,
@@ -714,19 +746,27 @@ class MasterViewModel(app: Application) : AndroidViewModel(app) {
     val selectedSize: StateFlow<Long>                    // bytes, -1 unknown (file presentation)
     val selectedBitmap: StateFlow<Bitmap?>               // decoded photo or rendered current PDF page (≤2048 px)
     val mediaPage: StateFlow<Int>; val mediaPageCount: StateFlow<Int>   // mirror the service
+    val playlist: StateFlow<List<SharedItem>>            // mirror the service
+    val itemIndex: StateFlow<Int>                        // mirror the service
     val loop: StateFlow<Boolean>
+    val loopPlaylist: StateFlow<Boolean>
+    val slideshow: StateFlow<Boolean>
     val speed: StateFlow<Float>
     val recentVideos: StateFlow<List<RecentVideo>>       // last 10 shared items (any kind), newest first
 
     fun bind()
     fun unbind()
-    fun onMediaPicked(uri: Uri, kind: String = "video")  // takePersistableUriPermission + service.setMediaUri (loads paused)
+    fun onMediaPicked(uri: Uri, kind: String = "video")  // takePersistableUriPermission + single-item playlist (loads paused); recents
+    fun onMediaPickedList(uris: List<Uri>)               // up to 50 items of mixed kinds -> service.setPlaylist; each kind derived
+                                                         // from ContentResolver.getType, else the display-name extension, else "file"
     fun playRecent(recent: RecentVideo)                  // re-select an item from recentVideos (its recorded kind)
+    fun showItem(index: Int); fun nextItem(); fun previousItem()   // playlist item for everyone
     fun showPage(page: Int); fun nextPage(); fun previousPage()   // PDF page for everyone
     fun startStreaming()                 // idempotent; does not reload media
     fun stopStreaming()
     fun play(); fun pause(); fun seekTo(positionMs: Long)
-    fun setLoop(enabled: Boolean)
+    fun setLoop(enabled: Boolean); fun setLoopPlaylist(enabled: Boolean)
+    fun setSlideshow(enabled: Boolean)
     fun setSpeed(speed: Float)
 }
 ```
@@ -744,9 +784,10 @@ including flips requested by guests.
 fun HostPickScreen(viewModel: MasterViewModel, onVideoChosen: () -> Unit, onEndRoom: () -> Unit)
 ```
 Pick-media step. The room is live as soon as the screen binds (the 4-digit room code is `pin`).
-Shows recents (`VideoThumbnail` with the kind's icon) and one pick-from-device button per kind
-(Video, Audio, Photo, PDF, File — all through `OpenDocument`, no storage permission); choosing
-anything calls `onVideoChosen`. The `RoomChip` opens `InviteSheet` (internal, it does not auto-open
+Shows recents (`VideoThumbnail` with the kind's icon) and a single **Add media** button that opens
+one `OpenMultipleDocuments` picker accepting `*/*` (no storage permission); the host may select up
+to 50 documents of mixed kinds in one go and each is presented by its own MIME type
+(`MediaKinds.kindForMime`). Choosing anything calls `onVideoChosen`. The `RoomChip` opens `InviteSheet` (internal, it does not auto-open
 here):
 ```kotlin
 @Composable internal fun InviteSheet(endpoint: String?, pin: String, guests: List<String>,
@@ -835,6 +876,8 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
     val currentRoom: StateFlow<RoomTarget?>
 
     // Discrete presentations (playhead.mediaKind image / pdf / file), fetched from GET /media:
+    val playlist: StateFlow<List<SharedItem>> // fetched from GET /playlist when playlistVersion changes
+    val itemIndex: StateFlow<Int>             // mirrors playhead.itemIndex
     val sharedBitmap: StateFlow<Bitmap?>      // decoded photo or rendered current PDF page
     val mediaDownloading: StateFlow<Boolean>
     val mediaProgress: StateFlow<Float>       // 0..1 while downloading; -1 when the size is unknown
@@ -851,6 +894,7 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
     fun play(); fun pause(); fun seekTo(positionMs: Long)   // PlayReq/PauseReq/SeekReq to the host
     fun setSpeed(speed: Float)
     fun showPage(page: Int); fun nextPage(); fun previousPage()   // PageReq to the host
+    fun showItem(index: Int); fun nextItem(); fun previousItem()  // ItemReq to the host
     fun saveSharedFile()                      // API 29+: MediaStore.Downloads insert (no permission)
     fun saveSharedFileTo(target: Uri)         // < 29: copy into a SAF-created document
 }

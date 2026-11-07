@@ -32,6 +32,7 @@ import com.syncstream.webrtc.ExoSurfaceVideoSource
 import com.syncstream.signaling.ClientHandle
 import com.syncstream.signaling.ClientRegistry
 import com.syncstream.core.PeerState
+import com.syncstream.core.SharedItem
 import com.syncstream.signaling.MediaPayload
 import com.syncstream.signaling.SignalingServer
 import com.syncstream.sync.AudioStreamer
@@ -160,6 +161,29 @@ class MasterStreamingService : LifecycleService() {
     private val _mediaPageCount = MutableStateFlow(0)
     val mediaPageCount: StateFlow<Int> = _mediaPageCount.asStateFlow()
 
+    /** Current playlist of shared items (1..50). */
+    private val _playlist = MutableStateFlow<List<SharedItem>>(emptyList())
+    val playlist: StateFlow<List<SharedItem>> = _playlist.asStateFlow()
+
+    private val playlistUris = mutableListOf<Uri>()
+    private val playlistPayloads = mutableListOf<MediaPayload>()
+    private var playlistVersion: Int = 0
+
+    /** Current 0-based active index in [playlist]. */
+    private val _itemIndex = MutableStateFlow(0)
+    val itemIndex: StateFlow<Int> = _itemIndex.asStateFlow()
+
+    /** Whether reaching the end of the playlist wraps back to item 0. */
+    private val _loopPlaylist = MutableStateFlow(false)
+    val loopPlaylist: StateFlow<Boolean> = _loopPlaylist.asStateFlow()
+
+    /** Whether the photo slideshow timer is currently running. */
+    private val _slideshow = MutableStateFlow(false)
+    val slideshow: StateFlow<Boolean> = _slideshow.asStateFlow()
+
+    private var slideshowIntervalMs: Long = DEFAULT_SLIDESHOW_MS
+    private var slideshowJob: Job? = null
+
     override fun onBind(intent: Intent): IBinder {
         super.onBind(intent)
         return binder
@@ -189,32 +213,81 @@ class MasterStreamingService : LifecycleService() {
     // ---- Commands from UI ----
 
     /**
-     * Loads [uri] paused at 0 (see [MasterPlayerController.setMediaUri]). If the room isn't live
-     * (not started yet, or stopped from the notification while the screen stayed bound) it is
-     * made live first, which loads [pendingUri]. Guests are told to jump to 0; the Pause for a
-     * previously-playing item is broadcast (before the Seek) by the main-thread playback observer.
-     * [kind] is the presentation type ("video", "audio", "image", "pdf" or "file"; see
-     * docs/plan-shareable-content.md) and [title] the display name the guests show. Non-timed
-     * kinds are served to guests from `GET /media` (the player is cleared); a PDF starts on page 0.
+     * Loads a single-item playlist for [uri] paused at 0 (see [setPlaylist]).
      */
     fun setMediaUri(uri: Uri, kind: String = "video", title: String? = null) {
-        val id = uri.toString().hashCode().toUInt().toString(16)
+        setPlaylist(listOf(uri), listOf(kind), listOf(title))
+    }
+
+    /**
+     * Replaces the current playlist with up to [MAX_PLAYLIST_ITEMS] [uris]; `kinds[i]` is the
+     * presentation kind of `uris[i]` (items may mix kinds; a missing entry defaults to "video").
+     * Registers all their payloads on [SignalingServer] so guests can prefetch upcoming items, and
+     * shows item 0 paused at position 0 / page 0.
+     */
+    fun setPlaylist(uris: List<Uri>, kinds: List<String>, titles: List<String?> = emptyList()) {
+        val capped = uris.take(MAX_PLAYLIST_ITEMS)
+        if (capped.isEmpty()) return
+        stopSlideshow()
+        playlistUris.clear()
+        playlistPayloads.clear()
+        val items = mutableListOf<SharedItem>()
+        capped.forEachIndexed { idx, uri ->
+            val id = "${uri.toString().hashCode().toUInt().toString(16)}_$idx"
+            val title = titles.getOrNull(idx)
+            val kind = kinds.getOrNull(idx) ?: "video"
+            val payload = buildMediaPayload(uri, id, title, kind)
+            playlistUris += uri
+            playlistPayloads += payload
+            items += SharedItem(id = id, kind = kind, title = payload.name, size = payload.sizeBytes)
+        }
+        playlistVersion++
+        _playlist.value = items
+        signalingServer?.let { srv ->
+            srv.clearMedia()
+            playlistPayloads.forEach { srv.registerMedia(it) }
+            srv.currentPlaylist = items
+        }
+        showItemInternal(0, autoPlay = false, stopSlideshowOnSwitch = false)
+    }
+
+    /**
+     * Switches the room to 0-based playlist [index]. Resets page to 0 and position to 0 (paused
+     * unless [autoPlay] is true, e.g. on M5b auto-advance). Manual navigation stops an active
+     * photo slideshow.
+     */
+    fun showItem(index: Int, autoPlay: Boolean = false) {
+        showItemInternal(index, autoPlay = autoPlay, stopSlideshowOnSwitch = true)
+    }
+
+    private fun showItemInternal(index: Int, autoPlay: Boolean, stopSlideshowOnSwitch: Boolean) {
+        val items = _playlist.value
+        if (items.isEmpty()) return
+        val clamped = index.coerceIn(0, items.lastIndex)
+        if (stopSlideshowOnSwitch) stopSlideshow()
+        _itemIndex.value = clamped
+        val uri = playlistUris[clamped]
+        val item = items[clamped]
+        val payload = playlistPayloads[clamped]
         pendingUri = uri
-        pendingKind = kind
-        pendingTitle = title
-        pendingId = id
-        val payload = buildMediaPayload(uri, id, title, kind)
-        pendingSize = payload.sizeBytes
+        pendingKind = item.kind
+        pendingTitle = item.title
+        pendingId = item.id
+        pendingSize = item.size
         _mediaPage.value = 0
-        _mediaPageCount.value = if (kind == "pdf") countPdfPages(uri) else 0
+        _mediaPageCount.value = if (item.kind == "pdf") countPdfPages(uri) else 0
         signalingServer?.currentMedia = payload
         if (!started) {
             startStreaming()
             return
         }
         val pc = playerController ?: return
-        pc.setMediaUri(uri, kind)
+        pc.setMediaUri(uri, item.kind)
+        syncEngine?.broadcastShowItem(clamped)
         syncEngine?.broadcastSeek(0L)
+        if (autoPlay && (item.kind == "video" || item.kind == "audio")) {
+            pc.play()
+        }
         broadcastSnapshot(pc.playback.value)
     }
 
@@ -233,17 +306,22 @@ class MasterStreamingService : LifecycleService() {
 
     /** Broadcasts a State heartbeat for [info] plus the current presentation metadata. */
     private fun broadcastSnapshot(info: PlaybackInfo, speed: Float = info.speed) {
+        val items = _playlist.value
         syncEngine?.broadcastState(
             playing = info.playing,
             positionMs = info.positionMs,
             durationMs = info.durationMs,
             speed = speed,
-            mediaKind = info.kind,
+            mediaKind = pendingKind.ifEmpty { info.kind },
             mediaTitle = pendingTitle,
             mediaId = pendingId,
             mediaPage = _mediaPage.value,
             mediaPageCount = _mediaPageCount.value,
             mediaSize = pendingSize,
+            itemIndex = _itemIndex.value,
+            itemCount = items.size.coerceAtLeast(1),
+            playlistVersion = playlistVersion,
+            slideshow = _slideshow.value,
         )
     }
 
@@ -362,6 +440,10 @@ class MasterStreamingService : LifecycleService() {
             override fun onClientPage(page: Int) {
                 mainHandler.post { showPage(page) }
             }
+
+            override fun onClientItem(index: Int) {
+                mainHandler.post { showItem(index) }
+            }
         })
 
         val peers = MasterPeerManager(
@@ -390,12 +472,20 @@ class MasterStreamingService : LifecycleService() {
         registerThermalListener()
         observePlayback()
 
-        pendingUri?.let { u ->
-            val id = pendingId ?: u.toString().hashCode().toUInt().toString(16).also { pendingId = it }
-            val payload = buildMediaPayload(u, id, pendingTitle, pendingKind)
-            pendingSize = payload.sizeBytes
-            server.currentMedia = payload
-            player.setMediaUri(u, pendingKind)
+        if (playlistPayloads.isNotEmpty()) {
+            playlistPayloads.forEach { server.registerMedia(it) }
+            server.currentPlaylist = _playlist.value
+            val activeIdx = _itemIndex.value.coerceIn(0, playlistPayloads.lastIndex)
+            server.currentMedia = playlistPayloads[activeIdx]
+            player.setMediaUri(playlistUris[activeIdx], pendingKind)
+        } else {
+            pendingUri?.let { u ->
+                val id = pendingId ?: u.toString().hashCode().toUInt().toString(16).also { pendingId = it }
+                val payload = buildMediaPayload(u, id, pendingTitle, pendingKind)
+                pendingSize = payload.sizeBytes
+                server.currentMedia = payload
+                player.setMediaUri(u, pendingKind)
+            }
         }
 
         // 1s State heartbeat broadcast to all clients.
@@ -421,6 +511,7 @@ class MasterStreamingService : LifecycleService() {
     }
 
     fun pause() {
+        stopSlideshow()
         playerController?.pause()
     }
 
@@ -431,6 +522,59 @@ class MasterStreamingService : LifecycleService() {
 
     fun setLoop(enabled: Boolean) {
         playerController?.setLoop(enabled)
+    }
+
+    fun setLoopPlaylist(enabled: Boolean) {
+        _loopPlaylist.value = enabled
+    }
+
+    /**
+     * Starts or stops the master-side photo slideshow timer (M5c). Advances `showItem(index + 1)`
+     * every [intervalMs] while the active item is a photo; stops automatically on manual item
+     * navigation, on landing on a non-photo item of a mixed playlist, or on reaching the end (when
+     * [loopPlaylist] is false).
+     */
+    fun setSlideshow(enabled: Boolean, intervalMs: Long = DEFAULT_SLIDESHOW_MS) {
+        slideshowIntervalMs = intervalMs
+        if (!enabled || pendingKind != "image" || _playlist.value.size <= 1) {
+            stopSlideshow()
+            playerController?.let { broadcastSnapshot(it.playback.value) }
+            return
+        }
+        if (_slideshow.value) return
+        _slideshow.value = true
+        playerController?.let { broadcastSnapshot(it.playback.value) }
+        slideshowJob?.cancel()
+        slideshowJob = serviceScope.launch(Dispatchers.Main.immediate) {
+            while (isActive && _slideshow.value) {
+                delay(slideshowIntervalMs)
+                if (!_slideshow.value || pendingKind != "image") break
+                val items = _playlist.value
+                val next = _itemIndex.value + 1
+                if (next < items.size) {
+                    showItemInternal(next, autoPlay = false, stopSlideshowOnSwitch = false)
+                } else if (_loopPlaylist.value && items.isNotEmpty()) {
+                    showItemInternal(0, autoPlay = false, stopSlideshowOnSwitch = false)
+                } else {
+                    stopSlideshow()
+                    playerController?.let { broadcastSnapshot(it.playback.value) }
+                    break
+                }
+                // Mixed playlist: the slideshow only runs across photos. Landing on a video, song,
+                // PDF or file ends it there (that item stays shown until someone navigates).
+                if (pendingKind != "image") {
+                    stopSlideshow()
+                    playerController?.let { broadcastSnapshot(it.playback.value) }
+                    break
+                }
+            }
+        }
+    }
+
+    private fun stopSlideshow() {
+        slideshowJob?.cancel()
+        slideshowJob = null
+        _slideshow.value = false
     }
 
     fun setSpeed(speed: Float) {
@@ -444,6 +588,7 @@ class MasterStreamingService : LifecycleService() {
         if (!started) return
         started = false
 
+        stopSlideshow()
         heartbeatJob?.cancel()
         heartbeatJob = null
         observeJob?.cancel()
@@ -610,8 +755,20 @@ class MasterStreamingService : LifecycleService() {
                         !info.ended -> sync?.broadcastPause(info.positionMs)
                     }
                 }
-                if (info.ended && !wasEnded) sync?.broadcastEnd()
-                wasEnded = info.ended
+                if (info.ended && !wasEnded) {
+                    wasEnded = true
+                    val items = _playlist.value
+                    val next = _itemIndex.value + 1
+                    if (next < items.size) {
+                        showItemInternal(next, autoPlay = true, stopSlideshowOnSwitch = false)
+                    } else if (_loopPlaylist.value && items.isNotEmpty()) {
+                        showItemInternal(0, autoPlay = true, stopSlideshowOnSwitch = false)
+                    } else {
+                        sync?.broadcastEnd()
+                    }
+                } else {
+                    wasEnded = info.ended
+                }
             }
         }
         val nsd = advertiser ?: return
@@ -747,6 +904,8 @@ class MasterStreamingService : LifecycleService() {
         const val EXTRA_MEDIA_URI = "extra_media_uri"
 
         private const val MAX_CLIENTS = 4
+        private const val MAX_PLAYLIST_ITEMS = 50
+        private const val DEFAULT_SLIDESHOW_MS = 5_000L
         // Fixed signaling port so a client's discovered host:port stays valid across master
         // restarts. An ephemeral port (0) changes every session, orphaning any client that
         // resolved the previous one: it then retries a dead port forever ("Connection refused")

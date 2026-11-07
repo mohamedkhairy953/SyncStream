@@ -1,6 +1,7 @@
 package com.syncstream.signaling
 
 import android.util.Log
+import com.syncstream.core.SharedItem
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.websocket.WebSockets
@@ -30,6 +31,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.builtins.ListSerializer
 
 /**
  * Connection states surfaced to the client UI/ViewModel.
@@ -199,6 +201,36 @@ class SignalingClient(
         } catch (t: Throwable) {
             Log.w(TAG, "downloadMedia($mediaId) failed", t)
             false
+        } finally {
+            runCatching { conn.disconnect() }
+        }
+    }
+
+    /**
+     * Fetches the master's current playlist (`GET /playlist`) as a list of [SharedItem]s, or null
+     * if the request fails.
+     */
+    suspend fun fetchPlaylist(): List<SharedItem>? = withContext(Dispatchers.IO) {
+        val encodedPin = URLEncoder.encode(pin, "UTF-8")
+        val sessionParam = currentSessionId?.let { "&sessionId=${URLEncoder.encode(it, "UTF-8")}" } ?: ""
+        val url = URL("http://$host:$port/playlist?pin=$encodedPin$sessionParam")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            connectTimeout = 5_000
+            readTimeout = 10_000
+            requestMethod = "GET"
+        }
+        try {
+            if (conn.responseCode != HttpURLConnection.HTTP_OK) {
+                Log.w(TAG, "fetchPlaylist HTTP ${conn.responseCode}")
+                return@withContext null
+            }
+            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            SignalJson.decodeFromString(ListSerializer(SharedItem.serializer()), body)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Log.w(TAG, "fetchPlaylist failed", t)
+            null
         } finally {
             runCatching { conn.disconnect() }
         }

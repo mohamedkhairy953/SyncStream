@@ -40,6 +40,25 @@ object MediaKinds {
         else -> "video"
     }
 
+    /** MIME filter for the single "Add media" picker: any type (every kind; see [kindForMime]). */
+    val ALL_MIME_TYPES: Array<String> = arrayOf("*/*")
+
+    /**
+     * Presentation kind for a MIME type: the video family -> [VIDEO], audio -> [AUDIO], image ->
+     * [IMAGE], `application/pdf` -> [PDF]; anything else (including null/blank) -> [FILE].
+     * Case-insensitive; parameters (`; charset=`) are ignored.
+     */
+    fun kindForMime(mime: String?): String {
+        val base = mime?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+        return when {
+            base.startsWith("video/") -> VIDEO
+            base.startsWith("audio/") -> AUDIO
+            base.startsWith("image/") -> IMAGE
+            base == "application/pdf" -> PDF
+            else -> FILE
+        }
+    }
+
     /** MIME filter handed to the system document picker for the kind. */
     fun mimeTypes(kind: String): Array<String> = when (kind) {
         AUDIO -> arrayOf("audio/*")

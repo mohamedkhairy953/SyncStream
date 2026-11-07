@@ -1,6 +1,7 @@
 package com.syncstream.signaling
 
 import android.util.Log
+import com.syncstream.core.SharedItem
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -12,6 +13,7 @@ import io.ktor.server.engine.embeddedServer
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondOutputStream
+import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.routing
 import io.ktor.server.websocket.WebSockets
@@ -28,6 +30,7 @@ import kotlinx.coroutines.channels.ClosedReceiveChannelException
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.builtins.ListSerializer
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration.Companion.seconds
@@ -68,11 +71,36 @@ class SignalingServer(
 ) {
 
     /**
-     * Currently shared non-video payload (photo, PDF, generic file) served at `GET /media`.
-     * Updated by the master whenever a new presentation item is picked.
+     * Registry of shared payloads served at `GET /media?id=<id>` so guests can fetch both the
+     * active item and prefetch upcoming items in the playlist.
+     */
+    private val mediaRegistry = ConcurrentHashMap<String, MediaPayload>()
+
+    /**
+     * Currently active non-video payload served at `GET /media`. Setting it also registers it in
+     * the media registry so `GET /media?id=` resolves it.
      */
     @Volatile
     var currentMedia: MediaPayload? = null
+        set(value) {
+            field = value
+            if (value != null) mediaRegistry[value.id] = value
+        }
+
+    /** Registers [payload] so guests can download or prefetch it via `GET /media?id=<id>`. */
+    fun registerMedia(payload: MediaPayload) {
+        mediaRegistry[payload.id] = payload
+    }
+
+    /** Clears all registered payloads and [currentMedia]. */
+    fun clearMedia() {
+        mediaRegistry.clear()
+        currentMedia = null
+    }
+
+    /** Current playlist served as JSON at `GET /playlist`. */
+    @Volatile
+    var currentPlaylist: List<SharedItem> = emptyList()
 
     interface Callbacks {
         /**
@@ -122,6 +150,17 @@ class SignalingServer(
             }
             routing {
                 webSocket(ROUTE) { handleSession(this) }
+                get(PLAYLIST_ROUTE) {
+                    val reqPin = call.request.queryParameters["pin"]
+                    val reqSession = call.request.queryParameters["sessionId"]
+                    val authed = (reqPin == pin) || (reqSession != null && outbounds.containsKey(reqSession))
+                    if (!authed) {
+                        call.respond(HttpStatusCode.Forbidden, "bad pin")
+                        return@get
+                    }
+                    val json = SignalJson.encodeToString(ListSerializer(SharedItem.serializer()), currentPlaylist)
+                    call.respondText(json, ContentType.Application.Json)
+                }
                 get(MEDIA_ROUTE) {
                     val reqPin = call.request.queryParameters["pin"]
                     val reqSession = call.request.queryParameters["sessionId"]
@@ -130,9 +169,13 @@ class SignalingServer(
                         call.respond(HttpStatusCode.Forbidden, "bad pin")
                         return@get
                     }
-                    val payload = currentMedia
                     val reqId = call.request.queryParameters["id"]
-                    if (payload == null || (reqId != null && reqId != payload.id)) {
+                    val payload = if (reqId != null) {
+                        mediaRegistry[reqId] ?: currentMedia?.takeIf { it.id == reqId }
+                    } else {
+                        currentMedia
+                    }
+                    if (payload == null) {
                         call.respond(HttpStatusCode.NotFound, "no media")
                         return@get
                     }
@@ -325,6 +368,7 @@ class SignalingServer(
         const val TAG = "SignalingServer"
         const val ROUTE = "/ws"
         const val MEDIA_ROUTE = "/media"
+        const val PLAYLIST_ROUTE = "/playlist"
         const val COPY_BUFFER = 64 * 1024
 
         /** [InputStream.skip] may skip fewer bytes than asked; loop (and read) until done. */

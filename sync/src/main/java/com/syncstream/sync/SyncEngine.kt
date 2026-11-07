@@ -40,6 +40,9 @@ class SyncEngine(private val scope: CoroutineScope) {
 
         /** A guest asked for 0-based PDF [page]; default no-op so timed-only masters ignore it. */
         fun onClientPage(page: Int) {}
+
+        /** A guest asked for 0-based playlist [index]; default no-op. */
+        fun onClientItem(index: Int) {}
     }
 
     private var masterCallbacks: Callbacks? = null
@@ -75,6 +78,7 @@ class SyncEngine(private val scope: CoroutineScope) {
             is SyncMessage.SeekReq -> masterCallbacks?.onClientSeek(message.positionMs)
             is SyncMessage.SpeedReq -> masterCallbacks?.onClientSpeed(message.speed)
             is SyncMessage.PageReq -> masterCallbacks?.onClientPage(message.page)
+            is SyncMessage.ItemReq -> masterCallbacks?.onClientItem(message.index)
             else -> Unit // master ignores its own broadcast types echoed back
         }
     }
@@ -108,6 +112,10 @@ class SyncEngine(private val scope: CoroutineScope) {
         mediaPage: Int = 0,
         mediaPageCount: Int = 0,
         mediaSize: Long = -1L,
+        itemIndex: Int = 0,
+        itemCount: Int = 1,
+        playlistVersion: Int = 0,
+        slideshow: Boolean = false,
     ) {
         broadcast(
             SyncMessage.State(
@@ -122,6 +130,10 @@ class SyncEngine(private val scope: CoroutineScope) {
                 mediaPage = mediaPage,
                 mediaPageCount = mediaPageCount,
                 mediaSize = mediaSize,
+                itemIndex = itemIndex,
+                itemCount = itemCount,
+                playlistVersion = playlistVersion,
+                slideshow = slideshow,
             ),
         )
     }
@@ -129,6 +141,11 @@ class SyncEngine(private val scope: CoroutineScope) {
     /** Flip every guest to 0-based PDF [page] now (the heartbeat repeats it for late joiners). */
     fun broadcastShowPage(page: Int) {
         broadcast(SyncMessage.ShowPage(page))
+    }
+
+    /** Switch every guest to 0-based playlist [index] now (the heartbeat repeats it for late joiners). */
+    fun broadcastShowItem(index: Int) {
+        broadcast(SyncMessage.ShowItem(index))
     }
 
     fun broadcastEnd() {
@@ -221,6 +238,11 @@ class SyncEngine(private val scope: CoroutineScope) {
         sendToMaster(SyncMessage.PageReq(page))
     }
 
+    /** CLIENT: request the master to switch to 0-based playlist [index] for everyone. */
+    fun sendItemRequest(index: Int) {
+        sendToMaster(SyncMessage.ItemReq(index))
+    }
+
     private fun sendToMaster(message: SyncMessage) {
         val channel = clientChannel ?: return
         if (channel.state() != DataChannel.State.OPEN) return
@@ -263,6 +285,18 @@ class SyncEngine(private val scope: CoroutineScope) {
                 lastState = state
                 publishPlayhead(state)
             }
+            is SyncMessage.ShowItem -> {
+                ended = false
+                val prev = lastState ?: return
+                val state = prev.copy(
+                    playing = false,
+                    positionMs = 0L,
+                    mediaPage = 0,
+                    itemIndex = message.index,
+                )
+                lastState = state
+                publishPlayhead(state)
+            }
             SyncMessage.End -> {
                 ended = true
                 val prev = lastState
@@ -276,11 +310,15 @@ class SyncEngine(private val scope: CoroutineScope) {
                     mediaPage = prev?.mediaPage ?: 0,
                     mediaPageCount = prev?.mediaPageCount ?: 0,
                     mediaSize = prev?.mediaSize ?: -1L,
+                    itemIndex = prev?.itemIndex ?: 0,
+                    itemCount = prev?.itemCount ?: 1,
+                    playlistVersion = prev?.playlistVersion ?: 0,
+                    slideshow = prev?.slideshow ?: false,
                 )
             }
             is SyncMessage.Ping, is SyncMessage.Pong,
             is SyncMessage.PlayReq, is SyncMessage.PauseReq, is SyncMessage.SeekReq,
-            is SyncMessage.SpeedReq, is SyncMessage.PageReq,
+            is SyncMessage.SpeedReq, is SyncMessage.PageReq, is SyncMessage.ItemReq,
             -> Unit // clock-channel traffic or master-bound requests; ignore on client
         }
     }
@@ -302,6 +340,10 @@ class SyncEngine(private val scope: CoroutineScope) {
             mediaPage = prev?.mediaPage ?: 0,
             mediaPageCount = prev?.mediaPageCount ?: 0,
             mediaSize = prev?.mediaSize ?: -1L,
+            itemIndex = prev?.itemIndex ?: 0,
+            itemCount = prev?.itemCount ?: 1,
+            playlistVersion = prev?.playlistVersion ?: 0,
+            slideshow = prev?.slideshow ?: false,
         )
         lastState = state
         return state
@@ -340,6 +382,10 @@ class SyncEngine(private val scope: CoroutineScope) {
             mediaPage = state.mediaPage,
             mediaPageCount = state.mediaPageCount,
             mediaSize = state.mediaSize,
+            itemIndex = state.itemIndex,
+            itemCount = state.itemCount,
+            playlistVersion = state.playlistVersion,
+            slideshow = state.slideshow,
         )
     }
 
@@ -375,4 +421,8 @@ data class PlayheadInfo(
     val mediaPage: Int = 0,
     val mediaPageCount: Int = 0,
     val mediaSize: Long = -1L,
+    val itemIndex: Int = 0,
+    val itemCount: Int = 1,
+    val playlistVersion: Int = 0,
+    val slideshow: Boolean = false,
 )

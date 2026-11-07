@@ -39,6 +39,41 @@ class SyncMessageTest {
         assertEquals(0, decoded.mediaPageCount)
         assertEquals(-1L, decoded.mediaSize)
         assertEquals(1f, decoded.speed)
+        assertEquals(0, decoded.itemIndex)
+        assertEquals(1, decoded.itemCount)
+        assertEquals(0, decoded.playlistVersion)
+        assertEquals(false, decoded.slideshow)
+    }
+
+    @Test
+    fun `state carries playlist and slideshow fields through a round trip`() {
+        val state = SyncMessage.State(
+            playing = false,
+            positionMs = 0L,
+            masterClockMs = 5678L,
+            durationMs = 0L,
+            mediaKind = "image",
+            mediaTitle = "photo2.jpg",
+            mediaId = "id2",
+            itemIndex = 2,
+            itemCount = 5,
+            playlistVersion = 3,
+            slideshow = true,
+        )
+        assertEquals(state, roundTrip(state))
+    }
+
+    @Test
+    fun `item commands round trip with their discriminators`() {
+        val show = SyncMessage.ShowItem(index = 3)
+        val encodedShow = SyncJson.encodeToString(SyncMessage.serializer(), show)
+        assertTrue(encodedShow, encodedShow.contains("\"type\":\"ShowItem\""))
+        assertEquals(show, roundTrip(show))
+
+        val req = SyncMessage.ItemReq(index = 1)
+        val encodedReq = SyncJson.encodeToString(SyncMessage.serializer(), req)
+        assertTrue(encodedReq, encodedReq.contains("\"type\":\"ItemReq\""))
+        assertEquals(req, roundTrip(req))
     }
 
     @Test

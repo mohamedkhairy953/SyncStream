@@ -7,10 +7,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -18,6 +15,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -30,9 +28,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -51,9 +47,10 @@ import com.syncstream.ui.theme.SyncSpacing
 /**
  * Host "Pick media" screen. Binds [com.syncstream.service.MasterStreamingService] (via the
  * ViewModel), which makes the room live so guests can join while the host chooses. Choosing a
- * recent item or a document from the picker (video, audio, photo, PDF or any file) loads it and
- * calls [onVideoChosen] (timed media starts paused; the host plays it from the player); leaving
- * asks for confirmation and ends the room via [onEndRoom].
+ * recent item, or any mix of documents from the single **Add media** picker (videos, songs,
+ * photos, PDFs and other files — each presented by its own MIME type), loads them and calls
+ * [onVideoChosen] (timed media starts paused; the host plays it from the player); leaving asks
+ * for confirmation and ends the room via [onEndRoom].
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -84,21 +81,17 @@ fun HostPickScreen(
         ActivityResultContracts.RequestPermission(),
     ) { /* result reflected via service.notificationsDenied after start */ }
 
-    // ---- Document picker (SAF, no storage permission). One launcher; the kind chosen when the
-    // picker was opened decides how the result is presented.
-    var pickKind by rememberSaveable { mutableStateOf(MediaKinds.VIDEO) }
+    // ---- Document picker (SAF, no storage permission). One any-type picker for one or up to 50
+    // items of mixed kinds; the ViewModel derives each item's presentation from its MIME type.
     val openDocumentLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        uri?.let {
-            viewModel.onMediaPicked(it, pickKind)
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.onMediaPickedList(uris)
             onVideoChosen()
         }
     }
-    val browse = { kind: String ->
-        pickKind = kind
-        openDocumentLauncher.launch(MediaKinds.mimeTypes(kind))
-    }
+    val browse = { openDocumentLauncher.launch(MediaKinds.ALL_MIME_TYPES) }
 
     BackHandler { confirmEnd = true }
 
@@ -168,8 +161,8 @@ fun HostPickScreen(
                     EmptyState(
                         Icons.Filled.VideoLibrary,
                         "No recent media",
-                        "Share a video, song, photo, PDF or any file from this device to start the room.",
-                        action = { PickButtons(onPick = browse) },
+                        "Share videos, songs, photos, PDFs or any files from this device to start the room.",
+                        action = { AddMediaButton(onClick = browse) },
                     )
                 }
             } else {
@@ -188,7 +181,7 @@ fun HostPickScreen(
                     )
                 }
                 item(span = { GridItemSpan(maxLineSpan) }) {
-                    PickButtons(onPick = browse)
+                    AddMediaButton(onClick = browse)
                 }
             }
 
@@ -227,23 +220,8 @@ fun HostPickScreen(
     }
 }
 
-/** One "browse" button per presentation kind, wrapping to the width available. */
-@OptIn(ExperimentalLayoutApi::class)
+/** The single "Add media" button: opens the any-type document picker (multi-select). */
 @Composable
-private fun PickButtons(onPick: (kind: String) -> Unit) {
-    FlowRow(
-        horizontalArrangement = Arrangement.spacedBy(SyncSpacing.s, Alignment.CenterHorizontally),
-        verticalArrangement = Arrangement.spacedBy(SyncSpacing.s),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        listOf(
-            MediaKinds.VIDEO to "Video",
-            MediaKinds.AUDIO to "Audio",
-            MediaKinds.IMAGE to "Photo",
-            MediaKinds.PDF to "PDF",
-            MediaKinds.FILE to "File",
-        ).forEach { (kind, label) ->
-            SecondaryButton(label, { onPick(kind) }, icon = MediaKinds.icon(kind))
-        }
-    }
+private fun AddMediaButton(onClick: () -> Unit) {
+    PrimaryButton("Add media", onClick, icon = Icons.Filled.Add)
 }

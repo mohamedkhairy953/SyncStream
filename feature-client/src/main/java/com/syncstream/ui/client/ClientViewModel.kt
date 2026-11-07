@@ -22,6 +22,7 @@ import com.syncstream.discovery.DiscoveryState
 import com.syncstream.discovery.NsdDiscoverer
 import com.syncstream.signaling.ConnectionState
 import com.syncstream.core.PeerState
+import com.syncstream.core.SharedItem
 import com.syncstream.core.renderPdfPage
 import com.syncstream.signaling.SignalingClient
 import com.syncstream.sync.ClockSync
@@ -106,6 +107,18 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
     val remoteVideoTrack: StateFlow<VideoTrack?> = _remoteVideoTrack.asStateFlow()
 
     // ---- Discrete presentations (image / pdf / file), fetched from the master's GET /media ----
+
+    /** Playlist of shared items fetched from `GET /playlist` when `playlistVersion` changes. */
+    private val _playlist = MutableStateFlow<List<SharedItem>>(emptyList())
+    val playlist: StateFlow<List<SharedItem>> = _playlist.asStateFlow()
+
+    /** Active 0-based index in [playlist], mirrored from the heartbeat / ShowItem. */
+    private val _itemIndex = MutableStateFlow(0)
+    val itemIndex: StateFlow<Int> = _itemIndex.asStateFlow()
+
+    private var loadedPlaylistVersion: Int = -1
+    private var playlistFetchJob: Job? = null
+    private var prefetchJob: Job? = null
 
     /** Decoded photo, or the rendered current PDF page, when the host presents one. */
     private val _sharedBitmap = MutableStateFlow<Bitmap?>(null)
@@ -342,6 +355,14 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
     fun nextPage() = showPage(_playhead.value.mediaPage + 1)
     fun previousPage() = showPage(_playhead.value.mediaPage - 1)
 
+    /** Playlist: ask the host to switch to 0-based [index] for everyone. */
+    fun showItem(index: Int) {
+        syncEngine?.sendItemRequest(index)
+    }
+
+    fun nextItem() = showItem(_playhead.value.itemIndex + 1)
+    fun previousItem() = showItem(_playhead.value.itemIndex - 1)
+
     /**
      * Saves the received file into the device's Downloads via MediaStore (API 29+; no storage
      * permission needed). Older devices use [saveSharedFileTo] with a SAF-created document.
@@ -517,12 +538,28 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * Folds the heartbeat's presentation fields into the discrete-media state: a new image/pdf/
      * file id starts a download from the host (cached per id under cacheDir), a PDF page change
-     * re-renders from the local copy, and a switch back to timed media clears everything.
+     * re-renders from the local copy, and a switch back to timed media clears everything. Also
+     * keeps [playlist] in sync when `playlistVersion` changes, evicts stale `shared_<id>` cache
+     * files, and prefetches `index + 1` once the active item finishes downloading.
      */
     private fun onPlayheadMediaUpdated(ph: PlayheadInfo) {
+        _itemIndex.value = ph.itemIndex
+        if (ph.playlistVersion > 0 && ph.playlistVersion != loadedPlaylistVersion && playlistFetchJob?.isActive != true) {
+            val targetVer = ph.playlistVersion
+            playlistFetchJob = viewModelScope.launch {
+                val items = signaling?.fetchPlaylist()
+                if (items != null) {
+                    loadedPlaylistVersion = targetVer
+                    _playlist.value = items
+                    evictStaleCache(items, _playhead.value.mediaId)
+                    maybePrefetchNext(_playhead.value)
+                }
+            }
+        }
         val discrete = ph.mediaKind == "image" || ph.mediaKind == "pdf" || ph.mediaKind == "file"
         if (!discrete) {
             if (loadedMediaId != null || _sharedBitmap.value != null || mediaDownloadJob != null) resetDiscreteMedia()
+            maybePrefetchNext(ph)
             return
         }
         val id = ph.mediaId ?: return
@@ -556,12 +593,52 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
                 "file" -> _sharedFile.value = dest
             }
             _mediaDownloading.value = false
+            maybePrefetchNext(_playhead.value)
+        }
+    }
+
+    /**
+     * Prefetches the discrete payload for `itemIndex + 1` in the background once the active item
+     * is ready. Skipped while the room is streaming video (`mediaKind == "video"`) per M5a §5.
+     */
+    private fun maybePrefetchNext(ph: PlayheadInfo) {
+        val isStreamingVideo = ph.mediaKind == "video"
+        if (isStreamingVideo || _mediaDownloading.value) return
+        val nextItem = _playlist.value.getOrNull(ph.itemIndex + 1) ?: return
+        val nextDiscrete = nextItem.kind == "image" || nextItem.kind == "pdf" || nextItem.kind == "file"
+        if (!nextDiscrete) return
+        val dest = File(getApplication<Application>().cacheDir, "shared_${nextItem.id}")
+        if (dest.exists() && dest.length() > 0L) return
+        if (prefetchJob?.isActive == true) return
+        prefetchJob = viewModelScope.launch {
+            signaling?.downloadMedia(nextItem.id, dest)
+        }
+    }
+
+    /**
+     * Deletes any `shared_<id>` (and `.part`) files in `cacheDir` whose id is not in [items]
+     * (and not the active [activeMediaId]).
+     */
+    private suspend fun evictStaleCache(items: List<SharedItem>, activeMediaId: String?) = withContext(Dispatchers.IO) {
+        val keepIds = items.mapTo(mutableSetOf()) { it.id }
+        if (activeMediaId != null) keepIds += activeMediaId
+        val cacheDir = getApplication<Application>().cacheDir
+        cacheDir.listFiles()?.forEach { file ->
+            val name = file.name
+            if (name.startsWith("shared_")) {
+                val rawId = name.removePrefix("shared_").removeSuffix(".part")
+                if (rawId !in keepIds) {
+                    runCatching { file.delete() }
+                }
+            }
         }
     }
 
     private fun resetDiscreteMedia() {
         mediaDownloadJob?.cancel()
         mediaDownloadJob = null
+        prefetchJob?.cancel()
+        prefetchJob = null
         renderJob?.cancel()
         renderJob = null
         closeSharedPdf()
@@ -620,6 +697,11 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun teardownRuntime() {
         resetDiscreteMedia()
+        playlistFetchJob?.cancel()
+        playlistFetchJob = null
+        loadedPlaylistVersion = -1
+        _playlist.value = emptyList()
+        _itemIndex.value = 0
         statsJob?.cancel()
         statsJob = null
         collectors.forEach { it.cancel() }

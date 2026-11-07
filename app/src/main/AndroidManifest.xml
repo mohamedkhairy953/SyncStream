@@ -17,6 +17,9 @@
 
     <!-- Explicitly NO RECORD_AUDIO and NO storage permissions (SAF + DataChannel PCM only). -->
 
+    <!-- Guests fetch shared photos/PDFs/files and the playlist from the master's embedded HTTP
+         server over plain http://<lan-ip>:<port>; Android blocks cleartext by default (API 28+). -->
+
     <application
         android:name=".SyncStreamApp"
         android:allowBackup="true"
@@ -25,6 +28,7 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:banner="@mipmap/ic_launcher"
         android:supportsRtl="true"
+        android:usesCleartextTraffic="true"
         android:theme="@style/Theme.SyncStream">
 
         <activity

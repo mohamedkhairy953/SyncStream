@@ -72,12 +72,21 @@ sealed class SyncMessage {
         val mediaPage: Int = 0,
         val mediaPageCount: Int = 0,
         val mediaSize: Long = -1L,
+        val itemIndex: Int = 0,
+        val itemCount: Int = 1,
+        val playlistVersion: Int = 0,
+        val slideshow: Boolean = false,
     ) : SyncMessage()
 
     /** Master -> client: show 0-based [page] of the current PDF presentation immediately. */
     @Serializable
     @SerialName("ShowPage")
     data class ShowPage(val page: Int) : SyncMessage()
+
+    /** Master -> client: switch to 0-based [index] in the current playlist immediately. */
+    @Serializable
+    @SerialName("ShowItem")
+    data class ShowItem(val index: Int) : SyncMessage()
 
     /** Master -> client: playback ended (STATE_ENDED). */
     @Serializable
@@ -108,6 +117,11 @@ sealed class SyncMessage {
     @Serializable
     @SerialName("PageReq")
     data class PageReq(val page: Int) : SyncMessage()
+
+    /** Client -> master: request 0-based playlist [index] be shown to everyone. */
+    @Serializable
+    @SerialName("ItemReq")
+    data class ItemReq(val index: Int) : SyncMessage()
 }
 
 /** Shared [Json] for DataChannel control messages. */

@@ -16,8 +16,9 @@ import androidx.compose.ui.tooling.preview.Preview
 import com.syncstream.ui.theme.SyncTheme
 
 /**
- * Previous / "n of total" / next for a paged presentation (PDF), styled for the player scrim.
- * [page] is 0-based; the buttons disable at either end.
+ * Previous / "n / total" / next for a paged presentation (PDF) or playlist items, styled for the
+ * player scrim. [page] is 0-based; the buttons disable at either end. [label] names the unit for
+ * accessibility descriptions ("page" or "item").
  */
 @Composable
 fun PageControls(
@@ -26,13 +27,14 @@ fun PageControls(
     onPrevious: () -> Unit,
     onNext: () -> Unit,
     modifier: Modifier = Modifier,
+    label: String = "page",
 ) {
     val colors = SyncTheme.colors
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
         IconButton(onClick = onPrevious, enabled = page > 0) {
             Icon(
                 Icons.AutoMirrored.Filled.NavigateBefore,
-                contentDescription = "Previous page",
+                contentDescription = "Previous $label",
                 tint = if (page > 0) colors.onScrim else colors.onScrimMuted,
             )
         }
@@ -44,7 +46,7 @@ fun PageControls(
         IconButton(onClick = onNext, enabled = page < pageCount - 1) {
             Icon(
                 Icons.AutoMirrored.Filled.NavigateNext,
-                contentDescription = "Next page",
+                contentDescription = "Next $label",
                 tint = if (page < pageCount - 1) colors.onScrim else colors.onScrimMuted,
             )
         }

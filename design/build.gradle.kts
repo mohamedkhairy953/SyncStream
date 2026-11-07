@@ -13,4 +13,5 @@ android {
 dependencies {
     implementation(libs.zxing.core)
     implementation(libs.androidx.compose.material.icons.extended)
+    testImplementation(libs.junit)
 }

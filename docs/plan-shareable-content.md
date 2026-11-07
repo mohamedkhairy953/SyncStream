@@ -45,7 +45,7 @@ Sync model per kind:
 | `State` presentation fields, `ShowPage` / `PageReq` | `:sync` |
 | `/media` route, `MediaPayload`, `downloadMedia` (resumable) | `:signaling` |
 | Audio-only / stopped-player modes (`setMediaUri(uri, kind)`) | `:player` |
-| Pick buttons (Video / Audio / Photo / PDF / File), host presentation UI, page sync | `:feature-master` |
+| Single any-type **Add media** picker (kind derived per item from MIME), host presentation UI, page sync | `:feature-master` |
 | Image viewer (pinch-zoom), audio panel, PDF pager, file card + save | `:feature-client` |
 | `MediaKinds`, `PageControls`, `VideoThumbnail` icon fallback | `:design` |
 
@@ -53,9 +53,14 @@ Every new message and signature gets a CONTRACTS.md section before implementatio
 
 ## 4. Phases
 
-> **Status (2026-10-23):** M1–M4 are implemented and committed on `master` (`872ce0b`, build
-> green, `:sync` and `:feature-client` unit tests pass). Still to verify on two physical devices.
-> M5 is not started; its section below was rewritten against the shipped M1–M4 design.
+> **Status (2026-11-06):** M1–M5 (including M5a playlist + manual navigation, M5b audio/video
+> auto-advance + loop playlist, and M5c photo slideshow) are implemented.
+>
+> **Update (2026-11-07):** the five per-kind pick buttons were replaced by one **Add media**
+> button (`OpenMultipleDocuments`, `*/*`). A selection may mix kinds; each item's kind comes from
+> its MIME type (`MediaKinds.kindForMime`, extension fallback, else `file`) and
+> `setPlaylist(uris, kinds, titles)` is per-item. Auto-advance crosses kinds (a discrete item then
+> stays shown); the slideshow stops when it reaches a non-photo item.
 
 1. **M1 — plumbing + audio.** Done. `State` gained `mediaKind`/`mediaTitle` (backwards
    compatible: defaults + `ignoreUnknownKeys`); `PlaybackInfo.kind`; SAF `audio/*` picking; host
@@ -64,7 +69,7 @@ Every new message and signature gets a CONTRACTS.md section before implementatio
 3. **M3 — PDFs.** Done. `PdfRenderer` page bitmaps on both sides + `ShowPage`/`PageReq` page sync.
 4. **M4 — generic files.** Done. Resumable transfer with progress + guest save (MediaStore
    `Downloads` on API 29+, SAF `CreateDocument` below).
-5. **M5 — gallery.** Not started. Split into three additive steps below.
+5. **M5 — gallery.** Done (M5a + M5b + M5c).
 
 ### M5 — gallery (playlist of shared items)
 
