@@ -14,6 +14,17 @@ devices (the **clients**), keeping every screen's playhead and audio frame-align
   tries it against every room it can see), or by **scanning** the QR (phones, one step). A
   **Trouble connecting?** fallback accepts the raw typed `host:port:pin` string for cameraless devices
   such as Android TV — see **Android TV** below.
+- **Different networks** — the invite sheet's **Create hotspot** action starts an Android
+  **local-only hotspot** on the master (local to the room, no internet access), shows its
+  SSID/password, and adds those credentials to the join QR. An Android 10+ guest scans the QR,
+  approves the system "connect to this Wi-Fi" prompt, and is taken straight into the room; older
+  devices and TVs connect to the shown Wi-Fi manually and then scan/enter the code. The app asks
+  for Nearby Wi-Fi devices (Android 13+) or Location (Android 12L and below, with location
+  services on) the first time. The hotspot is tied to the room and stops on **End room**.
+  Where the framework exposes the passphrase API (Android 16.1+), the app creates the hotspot
+  with an **8-digit numeric** password; on Android 12/15 it checks at runtime, finds that API
+  unavailable, and uses Android's generated password. Either way the QR connects guests without
+  them needing to type or remember it.
 - **Transport** — WebRTC carries one shared video track (master → each client, SEND_ONLY) plus
   three DataChannels per client: `cmd`, `ping`, `audio`.
 - **Sync** — three planes keep clients aligned:
@@ -46,9 +57,9 @@ plugins, and the dependency direction is acyclic (enforced by the module graph).
   └─→ :feature-master, :feature-client, :design, :core
 
 :feature-master           MasterStreamingService (foreground service) + HostPickScreen,
-                          InviteSheet, MasterPlayerScreen, MasterViewModel
+                          InviteSheet, MasterPlayerScreen, MasterViewModel, HotspotController
 :feature-client           NearbyRoomsSection, JoinCodeScreen, ScanScreen, ClientScreen (watch),
-                          ClientViewModel, RoomCodeMatcher
+                          ClientViewModel, RoomCodeMatcher, HotspotConnector
   └─→ :webrtc :player :signaling :sync :discovery :design :core
 
 ── capability libraries ──
@@ -99,11 +110,17 @@ Run the app on two or more devices on the same network.
   file starts transferring to every guest. When multiple items are shared, a playlist strip lets the host or any guest jump between
   items. The **invite sheet** opens automatically while no guest has joined, showing the 4-digit
   **room code**, the join QR and the guest list, with **Play for everyone** and **End room**.
+  It also offers **Create hotspot** when the devices are not on the same Wi-Fi: the app starts a
+  local-only hotspot (asking for the Nearby Wi-Fi/Location permission the first time), shows its
+  SSID and password (8 digits on Android 16.1+, otherwise Android-generated), and puts them in the
+  join QR so scanning guests connect and join in one step.
   Backing out of the full-screen player returns to the picker with the room still live; **End room**
-  stops hosting and returns to Home.
+  stops hosting (and the hotspot) and returns to Home.
 - **Guest:** Home lists **Rooms nearby** live. Tap one and type its 4-digit code; or tap **Enter
   code** to try the code against every room on the network; or tap **Scan QR** (hidden when the
-  device has no camera). If that fails, **Trouble connecting?** takes a `host:port:pin` string.
+  device has no camera). If the QR came from a host-hosted hotspot, the app connects to that Wi-Fi
+  first (Android 10+) and then joins; older devices are shown the SSID/password to connect manually.
+  If that fails, **Trouble connecting?** takes a `host:port:pin` string.
 - **Watching:** the guest watch screen shows a **Synced** pill, a sound toggle (muted by default)
   and auto-hiding transport controls with a speed menu. Everyone can control playback and switch
   playlist items for all participants (unless a photo slideshow is running); playback stays
@@ -128,10 +145,36 @@ Run the app on two or more devices on the same network.
 A TV is a natural **client** — the big screen to watch on — but has no camera. Home leads with the
 **Rooms nearby** list and **Enter code** (Scan QR is hidden); the join-code screen has an on-screen
 keypad and a **Trouble connecting?** dialog taking the `host:port:pin` string the host shows on its
-invite sheet — all navigable with the remote. The manifest marks touchscreen, camera, and leanback
-as not-required and adds a `LEANBACK_LAUNCHER` entry so the app installs and launches on Android TV.
-Hosting (local file picking, the touch player) is still phone/tablet-oriented; the supported TV use
-case is joining as a guest.
+invite sheet — all navigable with the remote. If the host created a hotspot, connect the TV to that
+Wi-Fi from system settings first; the invite sheet shows the SSID and password. The manifest marks
+touchscreen, camera, and leanback as not-required and adds a `LEANBACK_LAUNCHER` entry so the app
+installs and launches on Android TV. Hosting (local file picking, the touch player, and creating a
+hotspot) is still phone/tablet-oriented; the supported TV use case is joining as a guest.
+
+## Release
+
+The release build is signed with the upload key configured in `keystore.properties`
+(gitignored; keystore `app/syncstream-release.keystore`). Keep both backed up — losing the upload
+key blocks updates once Play App Signing is enrolled.
+
+```bash
+./gradlew :app:bundleRelease       # signed AAB for Play: app/build/outputs/bundle/release/
+./gradlew :app:assembleRelease     # signed APK for device smoke tests
+```
+
+`versionCode` / `versionName` live in `app/build.gradle.kts`; bump `versionCode` for every upload.
+The release build is minified/shrunk by R8; `app/proguard-rules.pro` keeps the WebRTC and
+`org.jni_zero` JNI surfaces. The release APK has been smoke-tested on the lab tablet and realme,
+including a host/guest join.
+
+Play Console release steps, store copy, data-safety answers, permission rationale and asset
+checklist are in [`docs/google-play-release.md`](docs/google-play-release.md). The privacy policy
+is published at <https://mohamedkhairy953.github.io/syncstream-privacy/> (source:
+[`docs/privacy-policy.md`](docs/privacy-policy.md)); support contact is
+mohamedsallam953@gmail.com. Store assets live in `docs/store/`.
+
+Target SDK is 36. Before raising it to 37 (Android 17), add the `ACCESS_LOCAL_NETWORK` runtime
+permission and a contextual request for LAN access.
 
 ## Design system
 

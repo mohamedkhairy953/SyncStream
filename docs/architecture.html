@@ -1,0 +1,462 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SyncStream — architecture at 3 levels</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --background: #ffffff;
+    --foreground: #1b1d22;
+    --card: #fbfbfc;
+    --muted: #f1f2f5;
+    --muted-foreground: #646b77;
+    --border: #e3e5ea;
+    --radius: 12px;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, "Cascadia Code", Consolas, "Liberation Mono", monospace;
+    --chart-1: #3f6fe8;
+    --chart-2: #0e9384;
+    --chart-3: #c67d1e;
+    --chart-4: #c2557a;
+    --chart-5: #7c5cd6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --background: #15171c;
+      --foreground: #e9ebef;
+      --card: #1c1f26;
+      --muted: #232730;
+      --muted-foreground: #9aa2ae;
+      --border: #2d323c;
+      --chart-1: #7aa2ff;
+      --chart-2: #33c9b6;
+      --chart-3: #edac55;
+      --chart-4: #e785a7;
+      --chart-5: #ac93f5;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--background); }
+  body {
+    margin: 0 auto;
+    max-width: 1040px;
+    padding: 34px 24px 64px;
+    font-family: var(--font-sans);
+    color: var(--foreground);
+    background: var(--background);
+    font-size: 13px;
+    line-height: 1.35;
+  }
+  .page-head { margin-bottom: 30px; }
+  .page-head h1 { margin: 0 0 5px; font-size: 21px; font-weight: 700; letter-spacing: -.02em; }
+  .page-head p { margin: 0; font-size: 12px; color: var(--muted-foreground); }
+  .wrap { display: flex; flex-direction: column; gap: 30px; width: 100%; }
+
+  .section-head { display: flex; align-items: baseline; gap: 8px; margin-bottom: 9px; flex-wrap: wrap; }
+  .kicker {
+    font-family: var(--font-mono); font-size: 9.5px; font-weight: 700;
+    letter-spacing: .1em; text-transform: uppercase; color: var(--chart-1);
+    padding: 2px 6px; border: 1px solid color-mix(in srgb, var(--chart-1) 45%, transparent);
+    border-radius: 5px; background: color-mix(in srgb, var(--chart-1) 10%, transparent);
+  }
+  .section-title { font-size: 15px; font-weight: 650; letter-spacing: -.01em; }
+  .section-sub { font-size: 11.5px; color: var(--muted-foreground); margin: 0 0 12px; }
+
+  .runtime {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 158px minmax(0, 1fr);
+    gap: 12px;
+    align-items: stretch;
+  }
+  .device {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 12px;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .device.master { box-shadow: inset 3px 0 0 var(--chart-1); }
+  .device.guest { box-shadow: inset 3px 0 0 var(--chart-2); }
+  .device-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 1px; }
+  .device-name { font-size: 12.5px; font-weight: 700; }
+  .badge {
+    font-size: 8.5px; text-transform: uppercase; letter-spacing: .06em;
+    color: var(--muted-foreground); border: 1px solid var(--border);
+    padding: 1px 5px; border-radius: 999px; white-space: nowrap;
+  }
+  .node {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 8px;
+    background: color-mix(in srgb, var(--foreground) 3.5%, transparent);
+    min-width: 0;
+  }
+  .node.master { background: color-mix(in srgb, var(--chart-1) 7%, transparent); border-color: color-mix(in srgb, var(--chart-1) 28%, var(--border)); }
+  .node.guest { background: color-mix(in srgb, var(--chart-2) 7%, transparent); border-color: color-mix(in srgb, var(--chart-2) 28%, var(--border)); }
+  .node-title { font-family: var(--font-mono); font-size: 10.8px; font-weight: 650; letter-spacing: -.01em; }
+  .node-desc { font-size: 9.8px; color: var(--muted-foreground); margin-top: 1px; }
+  .libs { display: flex; flex-wrap: wrap; gap: 4px; padding-top: 1px; }
+  .lib {
+    font-family: var(--font-mono); font-size: 8.9px; color: var(--muted-foreground);
+    border: 1px dashed var(--border); border-radius: 999px; padding: 2px 5px;
+  }
+  .lib-label { font-size: 8.5px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted-foreground); opacity: .8; margin-top: 2px; }
+
+  .wires { display: flex; flex-direction: column; justify-content: center; gap: 5px; position: relative; padding: 0 2px; }
+  .wires::before {
+    content: ""; position: absolute; left: 50%; top: 4%; bottom: 4%;
+    border-left: 1px dashed color-mix(in srgb, var(--foreground) 25%, transparent);
+    z-index: 0;
+  }
+  .wire {
+    position: relative; z-index: 1;
+    background: var(--background);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 4px 5px;
+    text-align: center;
+  }
+  .wire-name { font-family: var(--font-mono); font-size: 9.2px; font-weight: 700; }
+  .wire-desc { font-size: 8.6px; color: var(--muted-foreground); line-height: 1.25; }
+  .wire.discovery { border-style: dashed; }
+  .wire .flow { color: var(--chart-3); font-weight: 700; }
+
+  .layers { display: flex; flex-direction: column; }
+  .layer { display: grid; grid-template-columns: 82px minmax(0, 1fr); gap: 10px; align-items: center; padding: 8px 0; }
+  .layer-label {
+    font-family: var(--font-mono); font-size: 8.8px; text-transform: uppercase;
+    letter-spacing: .09em; color: var(--muted-foreground); text-align: right;
+  }
+  .layer-mods { display: flex; flex-wrap: wrap; gap: 6px; }
+  .mod {
+    border: 1px solid var(--border); border-radius: 8px; padding: 5px 9px;
+    background: color-mix(in srgb, var(--foreground) 3%, transparent);
+    min-width: 0;
+  }
+  .mod-name { font-family: var(--font-mono); font-size: 11.2px; font-weight: 700; }
+  .mod-role { font-size: 9.5px; color: var(--muted-foreground); }
+  .mod.shell { background: color-mix(in srgb, var(--chart-1) 10%, transparent); border-color: color-mix(in srgb, var(--chart-1) 35%, var(--border)); }
+  .mod.feature { background: color-mix(in srgb, var(--chart-2) 9%, transparent); border-color: color-mix(in srgb, var(--chart-2) 32%, var(--border)); }
+  .mod.cap { background: color-mix(in srgb, var(--chart-3) 9%, transparent); border-color: color-mix(in srgb, var(--chart-3) 32%, var(--border)); }
+  .mod.found { background: color-mix(in srgb, var(--chart-5) 9%, transparent); border-color: color-mix(in srgb, var(--chart-5) 32%, var(--border)); }
+  .dep { display: flex; align-items: center; gap: 7px; color: var(--muted-foreground); font-size: 8.8px; text-transform: uppercase; letter-spacing: .07em; }
+  .dep .ln { flex: 1; height: 0; border-top: 1px dashed var(--border); }
+  .dep .arrow { color: var(--chart-1); font-size: 11px; line-height: 1; }
+  .layer-note { font-size: 10.2px; color: var(--muted-foreground); margin-top: 8px; padding-left: 92px; }
+
+  .modgrid { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
+  .modcard {
+    border: 1px solid var(--border); border-radius: 10px; padding: 11px;
+    background: var(--card); min-width: 0;
+  }
+  .modcard-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .modcard-name { font-family: var(--font-mono); font-size: 11.8px; font-weight: 700; }
+  .modcard-desc { font-size: 9.9px; color: var(--muted-foreground); margin: 2px 0 7px; }
+  .types { display: flex; flex-wrap: wrap; gap: 3px; }
+  .type {
+    font-family: var(--font-mono); font-size: 9px; padding: 1.5px 5px;
+    border-radius: 4px; border: 1px solid var(--border);
+    background: color-mix(in srgb, var(--foreground) 4%, transparent);
+    white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis;
+  }
+  .tag {
+    font-size: 8px; text-transform: uppercase; letter-spacing: .07em;
+    padding: 1px 5px; border-radius: 999px; white-space: nowrap;
+    color: var(--muted-foreground); border: 1px solid var(--border);
+  }
+  .tag.shell { color: var(--chart-1); border-color: color-mix(in srgb, var(--chart-1) 45%, transparent); }
+  .tag.feature { color: var(--chart-2); border-color: color-mix(in srgb, var(--chart-2) 45%, transparent); }
+  .tag.cap { color: var(--chart-3); border-color: color-mix(in srgb, var(--chart-3) 45%, transparent); }
+  .tag.found { color: var(--chart-5); border-color: color-mix(in srgb, var(--chart-5) 45%, transparent); }
+
+  .legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 9.8px; color: var(--muted-foreground); margin-top: 10px; }
+  .legend span::before {
+    content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 2px;
+    margin-right: 4px; background: currentColor; vertical-align: middle;
+  }
+  .legend .l1 { color: var(--chart-1); } .legend .l2 { color: var(--chart-2); }
+  .legend .l3 { color: var(--chart-3); } .legend .l5 { color: var(--chart-5); }
+
+  @media (max-width: 620px) {
+    body { padding: 24px 16px 48px; }
+    .runtime { grid-template-columns: 1fr; }
+    .wires { display: grid; grid-template-columns: 1fr 1fr; padding: 2px 0; }
+    .wires::before { display: none; }
+    .wire { text-align: left; }
+    .layer { grid-template-columns: 60px minmax(0, 1fr); }
+    .layer-note { padding-left: 70px; }
+    .modgrid { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<header class="page-head">
+  <h1>SyncStream — architecture at 3 levels</h1>
+  <p>Runtime topology · Gradle module graph · key public types per module</p>
+</header>
+
+<div class="wrap">
+
+  <!-- LEVEL 1 -->
+  <section>
+    <div class="section-head">
+      <span class="kicker">Level 1</span>
+      <span class="section-title">Runtime topology — two roles, one LAN</span>
+    </div>
+    <p class="section-sub">The master is a foreground service that owns every runtime object; a guest is a ViewModel-scoped session. No cloud, no STUN/TURN.</p>
+
+    <div class="runtime">
+      <div class="device master">
+        <div class="device-head">
+          <span class="device-name">Master device</span>
+          <span class="badge">foreground service</span>
+        </div>
+        <div class="node master">
+          <div class="node-title">MasterStreamingService</div>
+          <div class="node-desc">owns all master state · FGS + wakelocks · exposes StateFlows to UI</div>
+        </div>
+        <div class="node master">
+          <div class="node-title">MasterPlayerController</div>
+          <div class="node-desc">ExoPlayer · MediaSession · PCM tap (48 kHz mono)</div>
+        </div>
+        <div class="node master">
+          <div class="node-title">SignalingServer</div>
+          <div class="node-desc">Ktor WS /ws · GET /media · GET /playlist (PIN-gated)</div>
+        </div>
+        <div class="node master">
+          <div class="node-title">MasterPeerManager</div>
+          <div class="node-desc">≤ 4 peers · one shared SEND_ONLY video track · 3 channels</div>
+        </div>
+        <div class="lib-label">capability objects</div>
+        <div class="libs">
+          <span class="lib">NsdAdvertiser</span>
+          <span class="lib">SyncEngine</span>
+          <span class="lib">ClockSync</span>
+          <span class="lib">AudioStreamer</span>
+          <span class="lib">ClientRegistry</span>
+        </div>
+      </div>
+
+      <div class="wires">
+        <div class="wire discovery">
+          <div class="wire-name">mDNS</div>
+          <div class="wire-desc">_syncstream._tcp<br>room discovery</div>
+        </div>
+        <div class="wire">
+          <div class="wire-name">WebSocket <span class="flow">↔</span></div>
+          <div class="wire-desc">SDP offer/answer<br>+ ICE · PIN join</div>
+        </div>
+        <div class="wire">
+          <div class="wire-name">WebRTC <span class="flow">→</span></div>
+          <div class="wire-desc">1 video track<br>master → guest</div>
+        </div>
+        <div class="wire">
+          <div class="wire-name">DataChannels <span class="flow">↔</span></div>
+          <div class="wire-desc">cmd · ping · audio<br>requests go back</div>
+        </div>
+        <div class="wire">
+          <div class="wire-name">HTTP <span class="flow">←</span></div>
+          <div class="wire-desc">guest pulls /media<br>PIN · Range resume</div>
+        </div>
+      </div>
+
+      <div class="device guest">
+        <div class="device-head">
+          <span class="device-name">Guest device</span>
+          <span class="badge">guestGraph VM</span>
+        </div>
+        <div class="node guest">
+          <div class="node-title">ClientViewModel</div>
+          <div class="node-desc">composes the guest session · one instance per guestGraph</div>
+        </div>
+        <div class="node guest">
+          <div class="node-title">SignalingClient</div>
+          <div class="node-desc">Ktor WS client · PIN handshake · reconnect</div>
+        </div>
+        <div class="node guest">
+          <div class="node-title">ClientPeerManager</div>
+          <div class="node-desc">answerer · receives video track + 3 channels</div>
+        </div>
+        <div class="node guest">
+          <div class="node-title">ClientScreen</div>
+          <div class="node-desc">SurfaceViewRenderer · photo/PDF/file viewers · save</div>
+        </div>
+        <div class="lib-label">capability objects</div>
+        <div class="libs">
+          <span class="lib">NsdDiscoverer</span>
+          <span class="lib">SyncEngine</span>
+          <span class="lib">ClockSync</span>
+          <span class="lib">AudioReceiver</span>
+          <span class="lib">RoomCodeMatcher</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="legend">
+      <span class="l1">master runtime</span>
+      <span class="l2">guest runtime</span>
+      <span class="l3">transport</span>
+      <span>clock domain: SystemClock.elapsedRealtime()</span>
+    </div>
+  </section>
+
+  <!-- LEVEL 2 -->
+  <section>
+    <div class="section-head">
+      <span class="kicker">Level 2</span>
+      <span class="section-title">Module graph — acyclic by convention</span>
+    </div>
+    <p class="section-sub">10 Gradle modules. Arrows point down only: shell → features → capability libraries → foundation.</p>
+
+    <div class="layers">
+      <div class="layer">
+        <div class="layer-label">shell</div>
+        <div class="layer-mods">
+          <div class="mod shell">
+            <div class="mod-name">:app</div>
+            <div class="mod-role">MainActivity + NavHost · SyncStreamApp · HomeScreen</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="dep"><span class="ln"></span><span class="arrow">↓</span> depends on <span class="ln"></span></div>
+
+      <div class="layer">
+        <div class="layer-label">features</div>
+        <div class="layer-mods">
+          <div class="mod feature">
+            <div class="mod-name">:feature-master</div>
+            <div class="mod-role">host flow + MasterStreamingService → player webrtc signaling sync discovery core</div>
+          </div>
+          <div class="mod feature">
+            <div class="mod-name">:feature-client</div>
+            <div class="mod-role">join + watch flow → webrtc signaling sync discovery core</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="dep"><span class="ln"></span><span class="arrow">↓</span> depends on <span class="ln"></span></div>
+
+      <div class="layer">
+        <div class="layer-label">capabilities</div>
+        <div class="layer-mods">
+          <div class="mod cap"><div class="mod-name">:webrtc</div><div class="mod-role">peers, video source → core</div></div>
+          <div class="mod cap"><div class="mod-name">:player</div><div class="mod-role">ExoPlayer + PCM tap → webrtc</div></div>
+          <div class="mod cap"><div class="mod-name">:signaling</div><div class="mod-role">WS + media HTTP → core</div></div>
+          <div class="mod cap"><div class="mod-name">:sync</div><div class="mod-role">clocks + commands (standalone)</div></div>
+          <div class="mod cap"><div class="mod-name">:discovery</div><div class="mod-role">mDNS (standalone)</div></div>
+        </div>
+      </div>
+
+      <div class="dep"><span class="ln"></span><span class="arrow">↓</span> depends on <span class="ln"></span></div>
+
+      <div class="layer">
+        <div class="layer-label">foundation</div>
+        <div class="layer-mods">
+          <div class="mod found"><div class="mod-name">:core</div><div class="mod-role">app-scoped singletons + shared types</div></div>
+          <div class="mod found"><div class="mod-name">:design</div><div class="mod-role">tokens + Compose components (no project deps)</div></div>
+        </div>
+      </div>
+    </div>
+    <p class="layer-note">No feature-to-feature edges. Both feature modules also depend on <span style="font-family:var(--font-mono)">:design</span> and <span style="font-family:var(--font-mono)">:core</span>; <span style="font-family:var(--font-mono)">:app</span> wires nav and the DI root.</p>
+  </section>
+
+  <!-- LEVEL 3 -->
+  <section>
+    <div class="section-head">
+      <span class="kicker">Level 3</span>
+      <span class="section-title">Inside each module — key public types</span>
+    </div>
+    <p class="section-sub">CONTRACTS.md is the binding public-API contract; these are the load-bearing classes and composables.</p>
+
+    <div class="modgrid">
+      <div class="modcard">
+        <div class="modcard-head"><span class="modcard-name">:app</span><span class="tag shell">shell</span></div>
+        <div class="modcard-desc">Process entry, WebRTC init, single-activity navigation.</div>
+        <div class="types">
+          <span class="type">SyncStreamApp</span><span class="type">MainActivity</span><span class="type">NavHost</span><span class="type">HomeScreen</span>
+        </div>
+      </div>
+
+      <div class="modcard">
+        <div class="modcard-head"><span class="modcard-name">:core</span><span class="tag found">foundation</span></div>
+        <div class="modcard-desc">Manual DI root; primitives that live for the whole process.</div>
+        <div class="types">
+          <span class="type">AppContainer</span><span class="type">PeerState</span><span class="type">JoinLink</span><span class="type">SharedItem</span><span class="type">formatByteSize</span><span class="type">renderPdfPage</span>
+        </div>
+      </div>
+
+      <div class="modcard">
+        <div class="modcard-head"><span class="modcard-name">:feature-master</span><span class="tag feature">feature</span></div>
+        <div class="modcard-desc">Everything the host sees and everything the room runs.</div>
+        <div class="types">
+          <span class="type">MasterStreamingService</span><span class="type">MasterViewModel</span><span class="type">HostPickScreen</span><span class="type">InviteSheet</span><span class="type">MasterPlayerScreen</span><span class="type">RecentVideosStore</span>
+        </div>
+      </div>
+
+      <div class="modcard">
+        <div class="modcard-head"><span class="modcard-name">:feature-client</span><span class="tag feature">feature</span></div>
+        <div class="modcard-desc">Join paths and the guest watch experience.</div>
+        <div class="types">
+          <span class="type">ClientViewModel</span><span class="type">JoinCodeScreen</span><span class="type">ScanScreen</span><span class="type">ClientScreen</span><span class="type">NearbyRoomsSection</span><span class="type">RoomCodeMatcher</span>
+        </div>
+      </div>
+
+      <div class="modcard">
+        <div class="modcard-head"><span class="modcard-name">:webrtc</span><span class="tag cap">capability</span></div>
+        <div class="modcard-desc">Peer lifecycle and the ExoPlayer→WebRTC frame bridge.</div>
+        <div class="types">
+          <span class="type">WebRtcCore</span><span class="type">ExoSurfaceVideoSource</span><span class="type">MasterPeerManager</span><span class="type">ClientPeerManager</span><span class="type">RtcConfigs</span>
+        </div>
+      </div>
+
+      <div class="modcard">
+        <div class="modcard-head"><span class="modcard-name">:player</span><span class="tag cap">capability</span></div>
+        <div class="modcard-desc">Master playback and the audio tap.</div>
+        <div class="types">
+          <span class="type">MasterPlayerController</span><span class="type">PlaybackInfo</span><span class="type">PcmTapProcessor</span>
+        </div>
+      </div>
+
+      <div class="modcard">
+        <div class="modcard-head"><span class="modcard-name">:signaling</span><span class="tag cap">capability</span></div>
+        <div class="modcard-desc">Ktor WebSocket transport plus PIN-gated media delivery.</div>
+        <div class="types">
+          <span class="type">SignalingServer</span><span class="type">SignalingClient</span><span class="type">ClientRegistry</span><span class="type">ClientFsm</span><span class="type">SignalMessage</span><span class="type">MediaPayload</span>
+        </div>
+      </div>
+
+      <div class="modcard">
+        <div class="modcard-head"><span class="modcard-name">:sync</span><span class="tag cap">capability</span></div>
+        <div class="modcard-desc">Clock offset, command plane, and PCM audio transport.</div>
+        <div class="types">
+          <span class="type">SyncEngine</span><span class="type">ClockSync</span><span class="type">SyncMessage</span><span class="type">AudioStreamer</span><span class="type">AudioReceiver</span><span class="type">PlayheadInfo</span>
+        </div>
+      </div>
+
+      <div class="modcard">
+        <div class="modcard-head"><span class="modcard-name">:discovery</span><span class="tag cap">capability</span></div>
+        <div class="modcard-desc">mDNS advertising and browsing with multicast locks.</div>
+        <div class="types">
+          <span class="type">NsdAdvertiser</span><span class="type">NsdDiscoverer</span><span class="type">DiscoveredService</span>
+        </div>
+      </div>
+
+      <div class="modcard">
+        <div class="modcard-head"><span class="modcard-name">:design</span><span class="tag found">foundation</span></div>
+        <div class="modcard-desc">The only place literal colors, type, spacing and shapes live.</div>
+        <div class="types">
+          <span class="type">SyncStreamTheme</span><span class="type">SyncSpacing</span><span class="type">SyncShapes</span><span class="type">SyncMotion</span><span class="type">RoomCard</span><span class="type">TransportControls</span><span class="type">PlayerOverlayScaffold</span><span class="type">PageControls</span><span class="type">MediaKinds</span><span class="type">JoinQr</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+</div>
+</body>
+</html>

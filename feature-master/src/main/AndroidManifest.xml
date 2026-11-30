@@ -8,6 +8,15 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
+    <!-- Master's local-only hotspot (WifiManager.startLocalOnlyHotspot). Android 13+ gates the
+         call behind NEARBY_WIFI_DEVICES; Android 12L and below use ACCESS_FINE_LOCATION plus
+         location services. The invite sheet requests the runtime permission on demand. -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"
+        android:usesPermissionFlags="neverForLocation" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"
+        android:maxSdkVersion="32" />
+
     <application>
         <service
             android:name="com.syncstream.service.MasterStreamingService"

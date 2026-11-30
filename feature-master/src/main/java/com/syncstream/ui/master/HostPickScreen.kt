@@ -61,6 +61,7 @@ fun HostPickScreen(
 ) {
     val pin by viewModel.pin.collectAsStateWithLifecycle()
     val endpoint by viewModel.endpoint.collectAsStateWithLifecycle()
+    val hotspot by viewModel.hotspot.collectAsStateWithLifecycle()
     val clients by viewModel.clients.collectAsStateWithLifecycle()
     val thermalWarning by viewModel.thermalWarning.collectAsStateWithLifecycle()
     val notificationsDenied by viewModel.notificationsDenied.collectAsStateWithLifecycle()
@@ -187,7 +188,7 @@ fun HostPickScreen(
 
             item(span = { GridItemSpan(maxLineSpan) }) {
                 Text(
-                    "Your room is live. Guests can join while you choose.",
+                    "Your room is live. Guests can join while you choose. On a different Wi-Fi? Tap the room code to create a hotspot.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -202,6 +203,9 @@ fun HostPickScreen(
             guests = clients.map { it.deviceName },
             // No video is chosen yet, so there is nothing to "Play for everyone".
             playing = true,
+            hotspot = hotspot,
+            onCreateHotspot = viewModel::startHotspot,
+            onStopHotspot = viewModel::stopHotspot,
             onPlayForEveryone = {},
             onEndRoom = { showInvite = false; onEndRoom() },
             onDismiss = { showInvite = false },

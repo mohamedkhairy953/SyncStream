@@ -121,6 +121,7 @@ fun MasterPlayerScreen(
     val loop by viewModel.loop.collectAsStateWithLifecycle()
     val speed by viewModel.speed.collectAsStateWithLifecycle()
     val endpoint by viewModel.endpoint.collectAsStateWithLifecycle()
+    val hotspot by viewModel.hotspot.collectAsStateWithLifecycle()
 
     var showInvite by remember { mutableStateOf(false) }
     var autoInviteShown by rememberSaveable { mutableStateOf(false) }
@@ -444,6 +445,9 @@ fun MasterPlayerScreen(
             pin = pin,
             guests = clients.map { it.deviceName },
             playing = playback.playing || !isTimedMedia,
+            hotspot = hotspot,
+            onCreateHotspot = viewModel::startHotspot,
+            onStopHotspot = viewModel::stopHotspot,
             onPlayForEveryone = { viewModel.play(); showInvite = false },
             onEndRoom = { showInvite = false; onEndRoom() },
             onDismiss = { showInvite = false },

@@ -7,7 +7,7 @@ android {
     namespace = "com.syncstream"
 
     defaultConfig {
-        applicationId = "com.syncstream"
+        applicationId = "com.khairy.syncstream"
         targetSdk = 36
         versionCode = 1
         versionName = "1.0.0"

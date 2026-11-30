@@ -20,6 +20,7 @@ import com.syncstream.appContainer
 import com.syncstream.discovery.DiscoveredService
 import com.syncstream.discovery.DiscoveryState
 import com.syncstream.discovery.NsdDiscoverer
+import com.syncstream.core.JoinInfo
 import com.syncstream.signaling.ConnectionState
 import com.syncstream.core.PeerState
 import com.syncstream.core.SharedItem
@@ -165,6 +166,14 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
     /** The in-flight [joinWithCode] matcher, cancelled by [cancelJoin] / [joinDirect]. */
     private var joinJob: Job? = null
 
+    private val _hotspotJoin = MutableStateFlow<HotspotJoinState>(HotspotJoinState.Idle)
+    val hotspotJoin: StateFlow<HotspotJoinState> = _hotspotJoin.asStateFlow()
+
+    private var hotspotConnector: HotspotConnector? = null
+
+    /** Set while a hotspot-backed scan is dialing the room, so [connect] keeps the Wi-Fi binding. */
+    private var joiningViaHotspot = false
+
     // ---- Runtime objects, alive only while connected ----
     private var core: WebRtcCore? = null
     private var signaling: SignalingClient? = null
@@ -237,6 +246,63 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
+     * QR path for a room shared over the master's own local-only hotspot: connect this device to
+     * the hotspot, then join the room. Android 10+ shows its standard Wi-Fi approval dialog.
+     */
+    fun joinWithHotspot(info: JoinInfo) {
+        val ssid = info.wifiSsid?.takeIf { it.isNotBlank() } ?: run {
+            _hotspotJoin.value = HotspotJoinState.Failed("This room's QR code has no hotspot details.")
+            return
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            _hotspotJoin.value = HotspotJoinState.Failed(manualHotspotMessage(info))
+            return
+        }
+        val connector = hotspotConnector ?: HotspotConnector(getApplication()).also {
+            hotspotConnector = it
+        }
+        _hotspotJoin.value = HotspotJoinState.Connecting(ssid)
+        connector.connect(ssid, info.wifiPassphrase, info.wifiSecurity) { connected ->
+            if (connected) {
+                joiningViaHotspot = true
+                joinDirect(RoomTarget(info.host, info.port, info.host), info.pin)
+                _hotspotJoin.value = HotspotJoinState.Joined
+            } else {
+                _hotspotJoin.value = HotspotJoinState.Failed(manualHotspotMessage(info))
+            }
+        }
+    }
+
+    fun clearHotspotJoin() {
+        _hotspotJoin.value = HotspotJoinState.Idle
+    }
+
+    /** Abandons a hotspot connection attempt (guest backed out of Scan). */
+    fun cancelHotspotJoin() {
+        hotspotConnector?.disconnect()
+        hotspotConnector = null
+        joiningViaHotspot = false
+        _hotspotJoin.value = HotspotJoinState.Idle
+    }
+
+    private fun manualHotspotMessage(info: JoinInfo): String {
+        val ssid = info.wifiSsid ?: "the host's hotspot"
+        val password = info.wifiPassphrase
+        val detail = if (password.isNullOrBlank()) {
+            "Connect to \"$ssid\" in Wi-Fi settings, then scan the QR again."
+        } else {
+            "Connect to \"$ssid\" (password \"$password\") in Wi-Fi settings, then scan the QR again."
+        }
+        return "Couldn't join the host's hotspot. $detail"
+    }
+
+    private fun releaseHotspotConnection() {
+        hotspotConnector?.disconnect()
+        hotspotConnector = null
+        joiningViaHotspot = false
+    }
+
+    /**
      * Dials [room] with [code] and waits for the master's verdict. [connect] resets [connection]
      * to `Connecting` first, so a `Connected` left over from a previous room can't satisfy the
      * wait. A room that never answers within [ATTEMPT_TIMEOUT_MS] is reported as unreachable; its
@@ -260,6 +326,8 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
      * [previousSessionId] (or the cached [lastSessionId]) lets the master reclaim our encoder slot.
      */
     fun connect(host: String, port: Int, pin: String, previousSessionId: String? = null) {
+        if (!joiningViaHotspot) releaseHotspotConnection()
+        joiningViaHotspot = false
         teardownRuntime()
         // Never let a stale Connected/Rejected from a previous room be observed for this dial.
         _connection.value = ConnectionState.Connecting
@@ -321,6 +389,8 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
     /** Tears down the live session and returns the UI to a disconnected baseline. */
     fun disconnect() {
         teardownRuntime() // also stops the signaling loop and sends a best-effort Bye
+        releaseHotspotConnection()
+        _hotspotJoin.value = HotspotJoinState.Idle
         _connection.value = ConnectionState.Disconnected
         _peerState.value = PeerState.CLOSED
         _remoteVideoTrack.value = null
@@ -742,6 +812,7 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         teardownRuntime()
+        releaseHotspotConnection()
         discoverer.stop()
         super.onCleared()
     }
@@ -763,6 +834,14 @@ sealed interface JoinStatus {
     data object Idle : JoinStatus
     data object Trying : JoinStatus
     data class Done(val result: MatchResult) : JoinStatus
+}
+
+/** Progress of a QR scan that must first join the master's local-only hotspot. */
+sealed interface HotspotJoinState {
+    data object Idle : HotspotJoinState
+    data class Connecting(val ssid: String) : HotspotJoinState
+    data class Failed(val message: String) : HotspotJoinState
+    data object Joined : HotspotJoinState
 }
 
 /** Outcome of saving a shared file to the device. */

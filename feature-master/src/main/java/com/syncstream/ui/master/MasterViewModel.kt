@@ -18,6 +18,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.syncstream.core.SharedItem
 import com.syncstream.discovery.AdvertiseState
+import com.syncstream.hotspot.HotspotState
 import com.syncstream.player.PlaybackInfo
 import com.syncstream.webrtc.ExoSurfaceVideoSource
 import com.syncstream.service.MasterStreamingService
@@ -64,6 +65,9 @@ class MasterViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _endpoint = MutableStateFlow<String?>(null)
     val endpoint: StateFlow<String?> = _endpoint.asStateFlow()
+
+    private val _hotspot = MutableStateFlow<HotspotState>(HotspotState.Idle)
+    val hotspot: StateFlow<HotspotState> = _hotspot.asStateFlow()
 
     private val _thermalWarning = MutableStateFlow(false)
     val thermalWarning: StateFlow<Boolean> = _thermalWarning.asStateFlow()
@@ -155,6 +159,7 @@ class MasterViewModel(app: Application) : AndroidViewModel(app) {
         override fun onServiceDisconnected(name: ComponentName?) {
             service = null
             _bound.value = false
+            _hotspot.value = HotspotState.Idle
             cancelCollectors()
         }
     }
@@ -283,6 +288,15 @@ class MasterViewModel(app: Application) : AndroidViewModel(app) {
         service?.stopStreaming()
     }
 
+    /** Starts the optional local-only hotspot (permission is requested by the invite sheet). */
+    fun startHotspot() {
+        service?.startHotspot()
+    }
+
+    fun stopHotspot() {
+        service?.stopHotspot()
+    }
+
     fun play() { service?.play() }
     fun pause() { service?.pause() }
     fun seekTo(positionMs: Long) { service?.seekTo(positionMs) }
@@ -335,6 +349,7 @@ class MasterViewModel(app: Application) : AndroidViewModel(app) {
         }
         collectors += viewModelScope.launch { svc.advertise.collect { _advertise.value = it } }
         collectors += viewModelScope.launch { svc.endpoint.collect { _endpoint.value = it } }
+        collectors += viewModelScope.launch { svc.hotspot.collect { _hotspot.value = it } }
         collectors += viewModelScope.launch { svc.thermalWarning.collect { _thermalWarning.value = it } }
         collectors += viewModelScope.launch { svc.notificationsDenied.collect { _notificationsDenied.value = it } }
         collectors += viewModelScope.launch { svc.playlist.collect { _playlist.value = it } }

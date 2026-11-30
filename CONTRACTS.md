@@ -48,11 +48,20 @@ Rules:
 ```kotlin
 // Single source of truth for the master's join-QR payload. Master builds it from its endpoint +
 // PIN; client parses a scanned QR back into JoinInfo. parse() returns null for any non-SyncStream
-// QR, so the scanner ignores foreign codes. Format: syncstream://join?h=<host>&p=<port>&pin=<pin>
-data class JoinInfo(val host: String, val port: Int, val pin: String)
+// QR, so the scanner ignores foreign codes. When the master shares its own local-only hotspot the
+// QR also carries that hotspot's credentials so the guest app can connect and join in one scan.
+// Format: syncstream://join?h=<host>&p=<port>&pin=<pin>[&ssid=<ssid>&pass=<pass>&wsec=<wpa2|wpa3|open>]
+data class JoinInfo(
+    val host: String, val port: Int, val pin: String,
+    val wifiSsid: String? = null,
+    val wifiPassphrase: String? = null,
+    val wifiSecurity: String? = null,
+)
 
 object JoinLink {
-    fun build(host: String, port: Int, pin: String): String   // QR payload (URI)
+    fun build(host: String, port: Int, pin: String,
+        wifiSsid: String? = null, wifiPassphrase: String? = null,
+        wifiSecurity: String? = null): String                  // QR payload (URI)
     fun parse(text: String): JoinInfo?                         // decode a scanned QR
     fun buildCode(host: String, port: Int, pin: String): String  // "host:port:pin" (TV-typeable)
     fun parseCode(text: String): JoinInfo?                     // accepts the URI OR "host:port:pin"
@@ -562,6 +571,38 @@ Format: 48kHz / 16-bit / mono. Parse the 12-byte header, schedule playout at
 
 ---
 
+## Package `com.syncstream.hotspot` (`:feature-master`)
+
+### `HotspotController`
+```kotlin
+data class HotspotInfo(val ssid: String, val passphrase: String?, val security: String)
+// security: "wpa2" | "wpa3" | "open" — the guest's WifiNetworkSpecifier uses it.
+
+sealed interface HotspotState {
+    data object Idle : HotspotState
+    data object Starting : HotspotState
+    data class Active(val info: HotspotInfo) : HotspotState
+    data class Failed(val message: String) : HotspotState
+}
+
+// Owns WifiManager.startLocalOnlyHotspot (API 26+). On Android 16.1+ the app resolves
+// SoftApConfiguration.Builder#setPassphrase at runtime and starts the hotspot with an 8-digit
+// numeric password; if that API is absent (Android 12/15) it falls back to the system-generated
+// password. The actual SSID/passphrase are published in Active. The invite sheet embeds them in
+// the join QR so guests do not need to type them.
+// Permission is requested by the invite sheet:
+//   Android 13+  -> NEARBY_WIFI_DEVICES (manifest, neverForLocation)
+//   Android 12L- -> ACCESS_FINE_LOCATION (maxSdkVersion=32) + location services on
+// start() also requires CHANGE_WIFI_STATE (normal).
+class HotspotController(context: Context) {
+    val state: StateFlow<HotspotState>
+    fun start()
+    fun stop()
+}
+```
+
+---
+
 ## Package `com.syncstream.service`
 
 ### `MasterStreamingService`
@@ -581,6 +622,7 @@ class MasterStreamingService : LifecycleService() {
     val playback: StateFlow<PlaybackInfo>         // delegates MasterPlayerController.playback
     val advertise: StateFlow<AdvertiseState>
     val endpoint: StateFlow<String?>              // "ip:port" for manual connect, null when not hosting
+    val hotspot: StateFlow<HotspotState>          // master's optional local-only hotspot
     val thermalWarning: StateFlow<Boolean>        // true after SEVERE downscale
     val notificationsDenied: StateFlow<Boolean>
     val mediaPage: StateFlow<Int>                 // current 0-based PDF page (0 otherwise)
@@ -599,6 +641,7 @@ class MasterStreamingService : LifecycleService() {
     fun play(); fun pause(); fun seekTo(positionMs: Long)   // main thread
     fun setLoop(enabled: Boolean); fun setLoopPlaylist(enabled: Boolean); fun setSpeed(speed: Float)
     fun setSlideshow(enabled: Boolean, intervalMs: Long = 5_000L)   // photos only; stops when it lands on a non-photo item
+    fun startHotspot(); fun stopHotspot()         // optional local-only hotspot (UI requests permission)
     fun stopStreaming()                           // teardown in strict reverse order (see below)
 }
 ```
@@ -610,6 +653,11 @@ video. Non-timed kinds clear the player (no video frames are streamed). A guest 
 load and the PDF page count always follow the **active item's** kind. Auto-advance after a timed
 item ends moves to the next item whatever its kind (a photo/PDF/file then stays shown until someone
 navigates); the photo slideshow advances only across photos and stops on a non-photo item.
+The optional hotspot (`HotspotController` owned by the service) is closed by `stopStreaming()`.
+When it becomes Active/Idle the service recomputes `endpoint` preferring the SoftAP interface
+(`ap0`, `softap0`, `swlan0`, `wlan1/2`), re-registers NSD best-effort, and the invite sheet puts
+the hotspot SSID/passphrase/security into the join QR. While the hotspot is active the endpoint
+is the AP address, which is what the QR and manual code use.
 Teardown order (strict): NSD unregister -> `Bye` to all -> close DataChannels -> `pc.close()`
 each -> stop Ktor -> `player.release()` -> `videoSource.release()`. EglBase + factory stay
 app-scoped (never released here). Wires: `SignalingServer.Callbacks` -> `MasterPeerManager`;
@@ -739,6 +787,7 @@ class MasterViewModel(app: Application) : AndroidViewModel(app) {
     val playback: StateFlow<PlaybackInfo>
     val advertise: StateFlow<AdvertiseState>
     val endpoint: StateFlow<String?>
+    val hotspot: StateFlow<HotspotState>
     val thermalWarning: StateFlow<Boolean>
     val notificationsDenied: StateFlow<Boolean>
     val selectedUri: StateFlow<Uri?>
@@ -764,6 +813,7 @@ class MasterViewModel(app: Application) : AndroidViewModel(app) {
     fun showPage(page: Int); fun nextPage(); fun previousPage()   // PDF page for everyone
     fun startStreaming()                 // idempotent; does not reload media
     fun stopStreaming()
+    fun startHotspot(); fun stopHotspot()   // delegate to the service
     fun play(); fun pause(); fun seekTo(positionMs: Long)
     fun setLoop(enabled: Boolean); fun setLoopPlaylist(enabled: Boolean)
     fun setSlideshow(enabled: Boolean)
@@ -791,11 +841,18 @@ to 50 documents of mixed kinds in one go and each is presented by its own MIME t
 here):
 ```kotlin
 @Composable internal fun InviteSheet(endpoint: String?, pin: String, guests: List<String>,
-    playing: Boolean, onPlayForEveryone: () -> Unit, onEndRoom: () -> Unit, onDismiss: () -> Unit)
+    playing: Boolean, hotspot: HotspotState,
+    onCreateHotspot: () -> Unit, onStopHotspot: () -> Unit,
+    onPlayForEveryone: () -> Unit, onEndRoom: () -> Unit, onDismiss: () -> Unit)
 ```
 It shows the room code, join QR (`JoinQr`), the typed `host:port:pin` code, guest avatars,
-**Play for everyone** and **End room**. Back shows an "End room?" `ConfirmDialog`; the notification banner's End room also calls
-`onEndRoom`. The caller must stop streaming in `onEndRoom` and pop to `home`.
+**Play for everyone** and **End room**. It also offers **Create hotspot** (requesting
+NEARBY_WIFI_DEVICES on Android 13+ or ACCESS_FINE_LOCATION on Android 12L and below), shows the
+active hotspot's SSID/password, and builds the join QR with those credentials so a guest can
+connect and join in one scan. Creating a hotspot while guests are connected asks for confirmation
+because they will be disconnected from the previous network. Back shows an "End room?"
+`ConfirmDialog`; the notification banner's End room also calls `onEndRoom`. The caller must stop
+streaming in `onEndRoom` and pop to `home`.
 
 ### `MasterPlayerScreen`
 ```kotlin
@@ -854,7 +911,12 @@ fun JoinCodeScreen(viewModel: ClientViewModel, room: RoomTarget?, onJoined: () -
 fun ScanScreen(viewModel: ClientViewModel, onJoined: () -> Unit, onBack: () -> Unit)
 ```
 Full-screen zxing `DecoratedBarcodeView` scanner (`CAMERA` requested on entry; explains and offers
-Back when there is no camera). A valid QR calls `viewModel.joinDirect`, then `onJoined`.
+Back when there is no camera). A valid QR joins the room. If the QR carries the master's local-only
+hotspot credentials, the screen first asks for NEARBY_WIFI_DEVICES (Android 13+) or
+ACCESS_FINE_LOCATION (Android 10–12L), connects via `WifiNetworkSpecifier` (system approval
+dialog), and joins once the network is available. Android 9 and below, a denied prompt, or a failed
+connection show the SSID/password with a manual-connect message. It calls
+`viewModel.joinWithHotspot` for that path and `viewModel.joinDirect` for a normal QR.
 
 ### `ClientViewModel`
 ```kotlin
@@ -874,6 +936,7 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
     val eglContext: EglBase.Context           // shared EGL context for the watch SurfaceViewRenderer
     val joinStatus: StateFlow<JoinStatus>     // Idle | Trying | Done(MatchResult)
     val currentRoom: StateFlow<RoomTarget?>
+    val hotspotJoin: StateFlow<HotspotJoinState>  // Idle | Connecting(ssid) | Failed(message) | Joined
 
     // Discrete presentations (playhead.mediaKind image / pdf / file), fetched from GET /media:
     val playlist: StateFlow<List<SharedItem>> // fetched from GET /playlist when playlistVersion changes
@@ -887,6 +950,8 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
     fun startDiscovery(); fun stopDiscovery()
     fun joinWithCode(code: String, rooms: List<RoomTarget>)   // RoomCodeMatcher over the rooms
     fun joinDirect(room: RoomTarget, pin: String)             // QR / host:port:pin, PIN known
+    fun joinWithHotspot(info: JoinInfo)      // connect to the QR's hotspot, then joinDirect
+    fun clearHotspotJoin(); fun cancelHotspotJoin()
     fun cancelJoin(); fun resetJoinStatus()
     fun connect(host: String, port: Int, pin: String, previousSessionId: String? = null)
     fun disconnect()
@@ -902,10 +967,22 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
 The session holds a `MulticastLock` during `connect` so the master's `.local` host ICE candidates
 resolve. Latency badge = delta-sampled `(ΔjitterBufferDelay / ΔjitterBufferEmittedCount)` from
 `pc.getStats` inbound-rtp + `rtt/2`, polled every 2s. `onCleared` tears the connection down.
+A hotspot-backed join uses the internal `HotspotConnector` (`WifiNetworkSpecifier`, API 29+),
+keeps the process bound to the hotspot for the session, and is released by `disconnect()` /
+`onCleared`. Normal reconnects release any stale hotspot binding first.
 A new `playhead.mediaId` of a discrete kind downloads the payload into `cacheDir/shared_<id>`
 (cached per id; resumable) and then decodes the photo, opens a `PdfRenderer` over the copy (pages
 rendered on `mediaPage` changes), or exposes the file. Switching back to timed media clears all of
 it.
+
+```kotlin
+sealed interface HotspotJoinState {
+    data object Idle : HotspotJoinState
+    data class Connecting(val ssid: String) : HotspotJoinState
+    data class Failed(val message: String) : HotspotJoinState
+    data object Joined : HotspotJoinState
+}
+```
 
 ### `ClientScreen`
 ```kotlin

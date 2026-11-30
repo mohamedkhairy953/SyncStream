@@ -25,6 +25,8 @@ import androidx.lifecycle.lifecycleScope
 import com.syncstream.appContainer
 import com.syncstream.discovery.AdvertiseState
 import com.syncstream.discovery.NsdAdvertiser
+import com.syncstream.hotspot.HotspotController
+import com.syncstream.hotspot.HotspotState
 import com.syncstream.player.MasterPlayerController
 import com.syncstream.player.PcmTapProcessor
 import com.syncstream.player.PlaybackInfo
@@ -51,8 +53,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.webrtc.DataChannel
 import org.webrtc.IceCandidate
 import java.security.SecureRandom
@@ -102,6 +107,9 @@ class MasterStreamingService : LifecycleService() {
     private var peerManager: MasterPeerManager? = null
     private var syncEngine: SyncEngine? = null
     private var audioStreamer: AudioStreamer? = null
+    private var hotspotController: HotspotController? = null
+    private var hotspotJob: Job? = null
+    private var boundPort: Int = 0
     private val registry = ClientRegistry(maxClients = MAX_CLIENTS)
 
     /** Per-client master-side clock responders keyed by sessionId. */
@@ -136,6 +144,10 @@ class MasterStreamingService : LifecycleService() {
     /** "ip:port" of the signaling server for manual connect, or null while not hosting. */
     private val _endpoint = MutableStateFlow<String?>(null)
     val endpoint: StateFlow<String?> = _endpoint.asStateFlow()
+
+    /** The optional local-only hotspot this master is sharing with guests. */
+    private val _hotspot = MutableStateFlow<HotspotState>(HotspotState.Idle)
+    val hotspot: StateFlow<HotspotState> = _hotspot.asStateFlow()
 
     private val _thermalWarning = MutableStateFlow(false)
     val thermalWarning: StateFlow<Boolean> = _thermalWarning.asStateFlow()
@@ -462,12 +474,40 @@ class MasterStreamingService : LifecycleService() {
             scope = serviceScope,
         )
         signalingServer = server
-        val boundPort = server.start(SIGNALING_PORT)
-        _endpoint.value = localEndpoint(boundPort)
+        val port = server.start(SIGNALING_PORT)
+        boundPort = port
+        _endpoint.value = localEndpoint(port, preferAp = false)
 
         val nsd = NsdAdvertiser(applicationContext)
         advertiser = nsd
-        nsd.register(boundPort, _sessionLabel.value)
+        nsd.register(port, _sessionLabel.value)
+
+        // Optional master-hosted hotspot. Guests on a different network can ask the host to
+        // create one; the host's endpoint is then the SoftAP address and the join QR carries the
+        // generated Wi-Fi credentials. The controller is owned here so it lives exactly as long
+        // as the room.
+        val hotspot = HotspotController(applicationContext)
+        hotspotController = hotspot
+        hotspotJob = serviceScope.launch {
+            var wasSharing = false
+            hotspot.state.collect { state ->
+                _hotspot.value = state
+                val sharing = state is HotspotState.Active
+                if (sharing != wasSharing) {
+                    wasSharing = sharing
+                    refreshEndpointAndAdvertising()
+                    if (sharing) {
+                        // The SoftAP interface can appear a moment after the reservation is
+                        // granted; re-read the address once it is up so the QR never points at
+                        // the Wi-Fi station address.
+                        delay(1_200)
+                        if (started && _hotspot.value is HotspotState.Active) {
+                            _endpoint.value = localEndpoint(boundPort, preferAp = true)
+                        }
+                    }
+                }
+            }
+        }
 
         registerThermalListener()
         observePlayback()
@@ -583,10 +623,27 @@ class MasterStreamingService : LifecycleService() {
         broadcastSnapshot(pc.playback.value, speed = speed)
     }
 
+    /** Starts the optional local-only hotspot (the invite sheet requests the permission first). */
+    fun startHotspot() {
+        hotspotController?.start()
+    }
+
+    /** Stops sharing the local-only hotspot and falls back to the regular LAN endpoint. */
+    fun stopHotspot() {
+        hotspotController?.stop()
+    }
+
     /** Tears down all runtime in strict reverse order. App-scoped EGL/factory persist. */
     fun stopStreaming() {
         if (!started) return
         started = false
+
+        hotspotJob?.cancel()
+        hotspotJob = null
+        hotspotController?.stop()
+        hotspotController = null
+        _hotspot.value = HotspotState.Idle
+        boundPort = 0
 
         stopSlideshow()
         heartbeatJob?.cancel()
@@ -833,20 +890,59 @@ class MasterStreamingService : LifecycleService() {
     }
 
     /**
-     * "ip:port" for the manual-connect fallback. Picks the first non-loopback site-local IPv4 —
-     * the SoftAP (`ap0`, e.g. 10.x) when this device hosts the hotspot, or the Wi-Fi (`wlan0`,
-     * e.g. 192.168.x) when it joined one. Falls back to "port N" if no address can be read.
+     * "ip:port" for the manual-connect fallback and the join QR. Picks a site-local IPv4 on an
+     * up, non-loopback interface. While the master hosts its own hotspot ([preferAp]), AP-like
+     * interfaces (`ap0`, `softap0`, `swlan0`, `wlan1/2`) win over the Wi-Fi station; otherwise the
+     * first site-local address is used. Falls back to "port N" if no address can be read.
      */
-    private fun localEndpoint(port: Int): String {
+    private fun localEndpoint(port: Int, preferAp: Boolean): String {
         val ip = runCatching {
-            NetworkInterface.getNetworkInterfaces().asSequence()
+            val candidates = NetworkInterface.getNetworkInterfaces().asSequence()
                 .filter { runCatching { it.isUp && !it.isLoopback }.getOrDefault(false) }
-                .flatMap { it.inetAddresses.asSequence() }
-                .filterIsInstance<Inet4Address>()
-                .firstOrNull { it.isSiteLocalAddress }
-                ?.hostAddress
+                .flatMap { iface ->
+                    iface.inetAddresses.asSequence()
+                        .filterIsInstance<Inet4Address>()
+                        .filter { it.isSiteLocalAddress }
+                        .map { iface.name to it.hostAddress }
+                }
+                .toList()
+            val ap = candidates.firstOrNull { (name, _) -> isApInterface(name) }?.second
+            val first = candidates.firstOrNull()?.second
+            if (preferAp) ap ?: first else first
         }.getOrNull()
         return if (ip != null) "$ip:$port" else "port $port"
+    }
+
+    private fun isApInterface(name: String): Boolean {
+        val normalized = name.lowercase()
+        return normalized.startsWith("ap") || normalized.startsWith("softap") ||
+            normalized.startsWith("swlan") || normalized == "wlan1" || normalized == "wlan2"
+    }
+
+    /** Recomputes the advertised endpoint and (re)registers mDNS on the current interface. */
+    private fun refreshEndpointAndAdvertising() {
+        if (!started || boundPort == 0) return
+        _endpoint.value = localEndpoint(boundPort, preferAp = _hotspot.value is HotspotState.Active)
+        restartAdvertising()
+    }
+
+    /**
+     * NSD is bound to the network that was active at registration time. Restart it best-effort
+     * when the hotspot comes up or goes away; the QR/typed endpoint remain the reliable path if a
+     * device's NsdManager doesn't follow the interface change.
+     */
+    private fun restartAdvertising() {
+        val nsd = advertiser ?: return
+        if (!started) return
+        serviceScope.launch {
+            nsd.unregister()
+            withTimeoutOrNull(2_000) {
+                nsd.state.first { it is AdvertiseState.Idle || it is AdvertiseState.Failed }
+            }
+            if (started && advertiser === nsd && boundPort != 0) {
+                nsd.register(boundPort, _sessionLabel.value)
+            }
+        }
     }
 
     // ---- Notification ----
