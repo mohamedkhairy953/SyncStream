@@ -47,21 +47,25 @@ Rules:
 ### `JoinLink`
 ```kotlin
 // Single source of truth for the master's join-QR payload. Master builds it from its endpoint +
-// PIN; client parses a scanned QR back into JoinInfo. parse() returns null for any non-SyncStream
-// QR, so the scanner ignores foreign codes. When the master shares its own local-only hotspot the
-// QR also carries that hotspot's credentials so the guest app can connect and join in one scan.
-// Format: syncstream://join?h=<host>&p=<port>&pin=<pin>[&ssid=<ssid>&pass=<pass>&wsec=<wpa2|wpa3|open>]
+// PIN + TLS certificate fingerprint; client parses a scanned QR back into JoinInfo. parse()
+// returns null for any non-SyncStream QR, so the scanner ignores foreign codes. When the master
+// shares its own local-only hotspot the QR also carries that hotspot's credentials so the guest
+// app can connect and join in one scan.
+// Format: syncstream://join?h=<host>&p=<port>&pin=<pin>&fp=<hex>[&ssid=<ssid>&pass=<pass>&wsec=<wpa2|wpa3|open>]
 data class JoinInfo(
     val host: String, val port: Int, val pin: String,
     val wifiSsid: String? = null,
     val wifiPassphrase: String? = null,
     val wifiSecurity: String? = null,
+    // SHA-256 (hex) of the master's TLS certificate; guests pin it. Null on the manual
+    // "host:port:pin" path, which then trusts the certificate on first use for the session.
+    val fingerprint: String? = null,
 )
 
 object JoinLink {
     fun build(host: String, port: Int, pin: String,
         wifiSsid: String? = null, wifiPassphrase: String? = null,
-        wifiSecurity: String? = null): String                  // QR payload (URI)
+        wifiSecurity: String? = null, fingerprint: String? = null): String  // QR payload (URI)
     fun parse(text: String): JoinInfo?                         // decode a scanned QR
     fun buildCode(host: String, port: Int, pin: String): String  // "host:port:pin" (TV-typeable)
     fun parseCode(text: String): JoinInfo?                     // accepts the URI OR "host:port:pin"
@@ -87,9 +91,11 @@ fun renderPdfPage(renderer: PdfRenderer, page: Int, maxDim: Int = 2048): Bitmap?
 ```kotlin
 class NsdAdvertiser(private val context: Context)
 
-// Advertises "_syncstream._tcp" on the given signaling port with a session label TXT record.
-// Holds a MulticastLock for the duration of registration. Idempotent re-register is a no-op.
-fun register(port: Int, sessionLabel: String)
+// Advertises "_syncstream._tcp" on the given signaling port with a session label TXT record and
+// the master's TLS certificate fingerprint ("fp") TXT record, so guests that discover the room
+// can pin its WSS/HTTPS identity without scanning the QR. Holds a MulticastLock for the duration
+// of registration. Idempotent re-register is a no-op.
+fun register(port: Int, sessionLabel: String, fingerprint: String? = null)
 fun unregister()
 
 val state: StateFlow<AdvertiseState>   // Idle | Registering | Registered(serviceName) | Failed(errorCode)
@@ -123,6 +129,7 @@ data class DiscoveredService(
     val host: String,      // resolved IPv4 literal
     val port: Int,
     val label: String?,    // TXT "label"
+    val fingerprint: String? = null,   // TXT "fp" master TLS certificate fingerprint
 )
 sealed interface DiscoveryState {
     data object Idle : DiscoveryState
@@ -175,11 +182,16 @@ PeerConnection first to reclaim the encoder slot) before `add`.
 
 ### `SignalingServer`
 ```kotlin
-// Ktor 3.5.0 embedded CIO WebSocket server. Route "/ws", one coroutine per client.
-// PIN-gated. Mutex-guarded sends per session. Constructed and owned by the service.
+// Ktor 3.5 embedded WebSocket server (Netty engine; CIO server cannot serve TLS). TLS ONLY:
+// WSS + HTTPS share one sslConnector using the master's pinned self-signed certificate (tls);
+// nothing listens in cleartext. Route "/ws", one coroutine per client. PIN-gated: a wrong PIN
+// yields Bye("bad pin") + close, and 5 consecutive wrong PINs from one remote address trip a
+// PinThrottle lockout (30 s, answered with Bye("too many attempts") without revealing the PIN's
+// validity). Mutex-guarded sends per session. Constructed and owned by the service.
 class SignalingServer(
     private val pin: String,
     private val masterName: String,
+    private val tls: HostTlsConfig,   // master's self-signed cert + SHA-256 fingerprint
     private val registry: ClientRegistry,
     private val callbacks: Callbacks,
     private val scope: CoroutineScope,
@@ -217,22 +229,56 @@ Behavior: validates `Hello.pin` == `pin`; wrong PIN -> `Bye("bad pin")` + close.
 `sessionId` (or reuses `Hello.clientId` on reconnect, signalling `isReconnect=true`). Uses
 `SignalJson` for (de)serialization.
 
-`GET /media?pin=<pin>&id=<mediaId>[&sessionId=<id>]` on the same port: authorised by the PIN or
-a live session id (else 403); looks `id` up in the registered media map (falling back to `currentMedia` when `id` is omitted; 404 when unknown). Responds
+`GET /media?id=<mediaId>` on the same port: authorised by the PIN in the `X-SyncStream-Pin`
+header or a live session id in the `X-SyncStream-Session` header (else 403) — auth never
+travels in the URL, so it cannot leak into logs or proxies. The `X-SyncStream-Session` value is
+accepted only while that session has a live outbound. Looks `id` up in the registered media map
+(falling back to `currentMedia` when `id` is omitted; 404 when unknown). Responds
 with `Content-Type`, `Content-Disposition: inline; filename=…`, `Accept-Ranges: bytes` and, when
 the size is known, `Content-Length`. A single `Range: bytes=start-[end]` is honoured with 206 +
 `Content-Range` (416 past the end); multi-range or unknown-size requests get the full body.
 
-`GET /playlist?pin=<pin>[&sessionId=<id>]`: authorised the same way; responds with `currentPlaylist`
+`GET /playlist`: authorised by the same headers; responds with `currentPlaylist`
 encoded as JSON (`List<SharedItem>`).
+
+### `HostCertificates` / `PinnedTrustManager` / `PinThrottle`
+```kotlin
+// Master's TLS identity: a self-signed certificate generated via ktor-network-tls-certificates,
+// persisted as a PKCS#12 keystore in the app's private storage (created on first hosting, reused
+// every later session so the fingerprint stays stable across rooms).
+data class HostTlsConfig(val keyStore: KeyStore, val alias: String, val password: String,
+    val fingerprintHex: String)   // lowercase hex SHA-256 of the certificate's DER encoding
+
+object HostCertificates {
+    fun getOrCreate(storeFile: File, passwordFile: File): HostTlsConfig
+    fun fingerprintOf(certificate: X509Certificate): String
+}
+
+// Trust manager pinning the master by fingerprint (QR "fp"/NSD "fp"). A null fingerprint (the
+// manual host:port:pin path) accepts the first presented certificate for the process lifetime —
+// trust on first use: protected against passive sniffing, not an active man-in-the-middle.
+class PinnedTrustManager(private val expectedFingerprint: String?) : X509TrustManager
+
+// Per-remote-address wrong-PIN limiter used by the Hello gate (pure JVM, injectable clock;
+// unit-tested). maxFailures consecutive failures -> lockoutMs lockout; success clears.
+class PinThrottle(
+    private val now: () -> Long = { System.currentTimeMillis() },
+    private val maxFailures: Int = 5,
+    private val lockoutMs: Long = 30_000L,
+)
+```
 
 ### `SignalingClient`
 ```kotlin
-// Ktor CIO WebSocket client (client devices). Mutex-guarded sends.
+// Ktor CIO WebSocket client (client devices). Dials wss:// over TLS with the master's certificate
+// pinned by `fingerprint` (from the join QR or NSD record); a null fingerprint — the manual
+// host:port:pin path — trusts the first certificate for the process lifetime (TOFU).
+// Media/playlist GETs use https:// with the same pinned trust and header auth. Mutex-guarded sends.
 class SignalingClient(
     private val host: String,
     private val port: Int,
     private val pin: String,
+    private val fingerprint: String? = null,   // SHA-256 hex of the master's certificate
     private val deviceName: String,
     private val callbacks: Callbacks,
     private val scope: CoroutineScope,
@@ -253,12 +299,13 @@ fun disconnect(reason: String? = null)
 suspend fun sendAnswer(sdp: String)
 suspend fun sendIce(sdpMid: String?, sdpMLineIndex: Int, candidate: String)
 
-// GET /media on the master into destFile (64 KB chunks on Dispatchers.IO, never in RAM).
-// onProgress(bytesRead, totalBytes /* -1 unknown */). A leftover destFile.part is resumed with a
+// GET /media on the master (https://, PIN in the X-SyncStream-Pin header) into destFile
+// (64 KB chunks on Dispatchers.IO, never in RAM). onProgress(bytesRead, totalBytes /* -1
+// unknown */). A leftover destFile.part is resumed with a
 // Range request (206) or restarted (200). True once the whole payload is in destFile.
 suspend fun downloadMedia(mediaId: String, destFile: File,
     onProgress: (bytesRead: Long, totalBytes: Long) -> Unit = { _, _ -> }): Boolean
-suspend fun fetchPlaylist(): List<SharedItem>?
+suspend fun fetchPlaylist(): List<SharedItem>?   // GET /playlist, same header auth
 
 val connection: StateFlow<ConnectionState>   // Disconnected | Connecting | Connected(sessionId) | Rejected(reason)
 ```
@@ -622,6 +669,7 @@ class MasterStreamingService : LifecycleService() {
     val playback: StateFlow<PlaybackInfo>         // delegates MasterPlayerController.playback
     val advertise: StateFlow<AdvertiseState>
     val endpoint: StateFlow<String?>              // "ip:port" for manual connect, null when not hosting
+    val fingerprint: StateFlow<String?>          // SHA-256 hex of the host's TLS certificate, null when not hosting
     val hotspot: StateFlow<HotspotState>          // master's optional local-only hotspot
     val thermalWarning: StateFlow<Boolean>        // true after SEVERE downscale
     val notificationsDenied: StateFlow<Boolean>
@@ -671,7 +719,11 @@ broadcasts that snapshot) both run on the main thread, so broadcasts stay ordere
 are cancelled in `stopStreaming()`. A loop restart broadcasts `Seek(0)`. Registers
 `PowerManager.OnThermalStatusChangedListener`: SEVERE -> `videoSource.adaptOutputFormat(960,540,24)`
 + set `thermalWarning`. FGS startup: requires POST_NOTIFICATIONS; if denied, set
-`notificationsDenied` (UI shows banner + stop control).
+`notificationsDenied` (UI shows banner + stop control). The ongoing notification shows
+"Hosting • N guest(s)" with `VISIBILITY_PRIVATE` — the room PIN never appears on the lock screen.
+The host's TLS identity (`HostCertificates.getOrCreate` over app-private
+`filesDir/syncstream-host.p12`) is created on first hosting and reused thereafter; its
+fingerprint is published in the join QR (`fp=`), the NSD `fp` TXT record and the invite sheet.
 
 Intent action constants (companion):
 ```kotlin
@@ -767,7 +819,7 @@ fun HomeScreen(onHost: () -> Unit, onJoinRoom: (RoomTarget) -> Unit, onScan: () 
 ```
 Start destination. Title, live `NearbyRoomsSection`, primary **Host a room**, secondary **Scan QR**
 (hidden without `FEATURE_CAMERA_ANY`) and **Enter code**. Nav routes are documented in `MainActivity`:
-`home`, `masterGraph{hostPick, masterPlayer}`, `guestGraph{joinCode?host&port&label, scan, watch}`;
+`home`, `masterGraph{hostPick, masterPlayer}`, `guestGraph{joinCode?host&port&label&fp, scan, watch}`;
 `MasterViewModel` / `ClientViewModel` are scoped to their graph entry, and every End room / Leave
 pops to `home` (End room calls `stopStreaming()` first).
 
@@ -787,6 +839,7 @@ class MasterViewModel(app: Application) : AndroidViewModel(app) {
     val playback: StateFlow<PlaybackInfo>
     val advertise: StateFlow<AdvertiseState>
     val endpoint: StateFlow<String?>
+    val fingerprint: StateFlow<String?>            // mirror the service (host TLS certificate)
     val hotspot: StateFlow<HotspotState>
     val thermalWarning: StateFlow<Boolean>
     val notificationsDenied: StateFlow<Boolean>
@@ -840,16 +893,19 @@ to 50 documents of mixed kinds in one go and each is presented by its own MIME t
 (`MediaKinds.kindForMime`). Choosing anything calls `onVideoChosen`. The `RoomChip` opens `InviteSheet` (internal, it does not auto-open
 here):
 ```kotlin
-@Composable internal fun InviteSheet(endpoint: String?, pin: String, guests: List<String>,
+@Composable internal fun InviteSheet(endpoint: String?, pin: String, fingerprint: String?,
+    guests: List<String>,
     playing: Boolean, hotspot: HotspotState,
     onCreateHotspot: () -> Unit, onStopHotspot: () -> Unit,
     onPlayForEveryone: () -> Unit, onEndRoom: () -> Unit, onDismiss: () -> Unit)
 ```
 It shows the room code, join QR (`JoinQr`), the typed `host:port:pin` code, guest avatars,
-**Play for everyone** and **End room**. It also offers **Create hotspot** (requesting
+**Play for everyone** and **End room**. The join QR embeds the master's TLS certificate
+`fingerprint` (from `MasterViewModel.fingerprint`) so scanning guests pin its identity, and — when the hotspot is active — its credentials as
+well so a guest can connect and join in one scan. It also offers **Create hotspot** (requesting
 NEARBY_WIFI_DEVICES on Android 13+ or ACCESS_FINE_LOCATION on Android 12L and below), shows the
-active hotspot's SSID/password, and builds the join QR with those credentials so a guest can
-connect and join in one scan. Creating a hotspot while guests are connected asks for confirmation
+active hotspot's SSID/password, and copies the passphrase with
+`ClipDescription.EXTRA_IS_SENSITIVE` so it is hidden from the clipboard overlay. Creating a hotspot while guests are connected asks for confirmation
 because they will be disconnected from the previous network. Back shows an "End room?"
 `ConfirmDialog`; the notification banner's End room also calls `onEndRoom`. The caller must stop
 streaming in `onEndRoom` and pop to `home`.
@@ -873,7 +929,8 @@ their overlays never auto-hide.
 
 ### `RoomTarget` and `RoomCodeMatcher`
 ```kotlin
-data class RoomTarget(val host: String, val port: Int, val label: String)
+data class RoomTarget(val host: String, val port: Int, val label: String,
+    val fingerprint: String? = null)   // master's TLS cert fingerprint when known (QR / NSD)
 enum class AttemptResult { Accepted, WrongCode, RoomFull, Unreachable }
 sealed interface MatchResult { Joined(room), WrongCode, RoomFull(room), Unreachable(room), NoMatch, NoRooms }
 object RoomCodeMatcher {

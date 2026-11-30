@@ -35,6 +35,8 @@ import com.syncstream.signaling.ClientHandle
 import com.syncstream.signaling.ClientRegistry
 import com.syncstream.core.PeerState
 import com.syncstream.core.SharedItem
+import com.syncstream.signaling.HostCertificates
+import com.syncstream.signaling.HostTlsConfig
 import com.syncstream.signaling.MediaPayload
 import com.syncstream.signaling.SignalingServer
 import com.syncstream.sync.AudioStreamer
@@ -49,6 +51,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.io.File
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -104,6 +107,7 @@ class MasterStreamingService : LifecycleService() {
     private var pcmTap: PcmTapProcessor? = null
     private var signalingServer: SignalingServer? = null
     private var advertiser: NsdAdvertiser? = null
+    private var hostTls: HostTlsConfig? = null
     private var peerManager: MasterPeerManager? = null
     private var syncEngine: SyncEngine? = null
     private var audioStreamer: AudioStreamer? = null
@@ -144,6 +148,13 @@ class MasterStreamingService : LifecycleService() {
     /** "ip:port" of the signaling server for manual connect, or null while not hosting. */
     private val _endpoint = MutableStateFlow<String?>(null)
     val endpoint: StateFlow<String?> = _endpoint.asStateFlow()
+
+    /**
+     * SHA-256 fingerprint of the master's TLS certificate while hosting (null otherwise). It is
+     * embedded in the join QR and the NSD TXT record so guests can pin the WSS/HTTPS identity.
+     */
+    private val _fingerprint = MutableStateFlow<String?>(null)
+    val fingerprint: StateFlow<String?> = _fingerprint.asStateFlow()
 
     /** The optional local-only hotspot this master is sharing with guests. */
     private val _hotspot = MutableStateFlow<HotspotState>(HotspotState.Idle)
@@ -466,9 +477,20 @@ class MasterStreamingService : LifecycleService() {
         )
         peerManager = peers
 
+        // The host's TLS identity: a self-signed certificate persisted in the app-private
+        // keystore, created on first hosting and reused for every later session. The QR and the
+        // NSD TXT record publish its fingerprint; guests refuse any other certificate.
+        val tls = HostCertificates.getOrCreate(
+            storeFile = File(applicationContext.filesDir, "syncstream-host.p12"),
+            passwordFile = File(applicationContext.filesDir, "syncstream-host.pwd"),
+        )
+        hostTls = tls
+        _fingerprint.value = tls.fingerprintHex
+
         val server = SignalingServer(
             pin = _pin.value,
             masterName = masterName(),
+            tls = tls,
             registry = registry,
             callbacks = signalingCallbacks,
             scope = serviceScope,
@@ -480,7 +502,7 @@ class MasterStreamingService : LifecycleService() {
 
         val nsd = NsdAdvertiser(applicationContext)
         advertiser = nsd
-        nsd.register(port, _sessionLabel.value)
+        nsd.register(port, _sessionLabel.value, tls.fingerprintHex)
 
         // Optional master-hosted hotspot. Guests on a different network can ask the host to
         // create one; the host's endpoint is then the SoftAP address and the join QR carries the
@@ -693,6 +715,7 @@ class MasterStreamingService : LifecycleService() {
 
         _advertise.value = AdvertiseState.Idle
         _endpoint.value = null
+        _fingerprint.value = null
         _thermalWarning.value = false
 
         // Clear the session identity set in startStreaming(). MasterScreen derives its live/
@@ -940,7 +963,7 @@ class MasterStreamingService : LifecycleService() {
                 nsd.state.first { it is AdvertiseState.Idle || it is AdvertiseState.Failed }
             }
             if (started && advertiser === nsd && boundPort != 0) {
-                nsd.register(boundPort, _sessionLabel.value)
+                nsd.register(boundPort, _sessionLabel.value, hostTls?.fingerprintHex)
             }
         }
     }
@@ -974,12 +997,13 @@ class MasterStreamingService : LifecycleService() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("SyncStream — streaming")
-            .setContentText("PIN ${_pin.value} • ${registry.count()} client(s)")
+            .setContentText("Hosting • ${registry.count()} guest(s)")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setOngoing(true)
             .setContentIntent(contentIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopIntent)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .build()
     }
 

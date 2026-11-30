@@ -1,7 +1,16 @@
 package com.syncstream.ui.client
 
-/** A room the guest can dial: a discovered master or one chosen on Home. */
-data class RoomTarget(val host: String, val port: Int, val label: String)
+/**
+ * A room the guest can dial: a discovered master or one chosen on Home. [fingerprint] is the
+ * master's TLS certificate fingerprint when known (discovery or QR); a null value means the
+ * guest falls back to trusting the master's certificate on first use for the session.
+ */
+data class RoomTarget(
+    val host: String,
+    val port: Int,
+    val label: String,
+    val fingerprint: String? = null,
+)
 
 /** Outcome of one connection attempt with a code. */
 enum class AttemptResult { Accepted, WrongCode, RoomFull, Unreachable }

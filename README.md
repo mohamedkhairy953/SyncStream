@@ -8,8 +8,7 @@ devices (the **clients**), keeping every screen's playhead and audio frame-align
 
 ## How it works
 
-- **Connecting** — the host shows a 4-digit **room code** (plus a join QR encoding a `syncstream://join?h=…&p=…&pin=…` link
-  on the invite sheet). A guest joins by tapping a **nearby room** on Home (found over mDNS,
+- **Connecting** — the host shows a 4-digit **room code** (plus a join QR encoding a `syncstream://join?h=…&p=…&pin=…&fp=…` link — `fp` is the SHA-256 fingerprint of the host's TLS certificate) on the invite sheet. A guest joins by tapping a **nearby room** on Home (found over mDNS,
   `_syncstream._tcp`) and typing the code, by **entering the code** with no room chosen (the app
   tries it against every room it can see), or by **scanning** the QR (phones, one step). A
   **Trouble connecting?** fallback accepts the raw typed `host:port:pin` string for cameraless devices
@@ -28,7 +27,9 @@ devices (the **clients**), keeping every screen's playhead and audio frame-align
 - **Transport** — WebRTC carries one shared video track (master → each client, SEND_ONLY) plus
   three DataChannels per client: `cmd`, `ping`, `audio`.
 - **Sync** — three planes keep clients aligned:
-  1. *Signaling* (Ktor WebSocket): SDP offer/answer + ICE. The master is always the offerer.
+  1. *Signaling* (Ktor WebSocket over **TLS** — `wss://`; the master serves a self-signed
+     certificate whose fingerprint travels in the join QR and the mDNS `fp` TXT record, and
+     guests refuse any other certificate): SDP offer/answer + ICE. The master is always the offerer.
   2. *Clock sync* (`ping`): estimates `offset = masterClock − clientClock` (EWMA-smoothed). The
      clock domain everywhere is `SystemClock.elapsedRealtime()`.
   3. *Playback sync* (`cmd`): the master broadcasts Play/Pause/Seek/End + a 1 Hz heartbeat;
@@ -40,9 +41,9 @@ devices (the **clients**), keeping every screen's playhead and audio frame-align
 - **Other content** — the heartbeat names what the room is showing (`mediaKind`: video, audio,
   image, pdf or file, plus a title, a payload id, the PDF page, the size, the playlist index/count/version,
   and whether a photo slideshow is active). Photos, PDFs and files are *not* re-encoded through the
-  video pipeline: guests fetch the original from the master's own HTTP endpoint (`GET /media?id=` on
-  the signaling port, PIN-gated, resumable with `Range`; plain HTTP, so the app opts into
-  `usesCleartextTraffic`) and render it locally, prefetching the next
+  video   pipeline: guests fetch the original from the master's own **HTTPS** endpoint (`GET /media?id=` on
+  the signaling port, PIN-gated via a request header, resumable with `Range`) and render it
+  locally, prefetching the next
   item in a playlist (`GET /playlist`) while evicting stale cached items. Audio reuses the PCM channel
   with no video track; a PDF page flip is a `ShowPage` command on `cmd` and a playlist item switch is
   a `ShowItem` command, both repeated on the heartbeat for late joiners.
@@ -65,7 +66,7 @@ plugins, and the dependency direction is acyclic (enforced by the module graph).
 ── capability libraries ──
 :webrtc      WebRtcCore, peer managers, ExoSurfaceVideoSource, RtcConfigs   → :core
 :player      MasterPlayerController, PcmTapProcessor                        → :webrtc, :core
-:signaling   Ktor server/client (+ GET /media & GET /playlist), ClientFsm, ClientRegistry, SignalMessage → :core
+:signaling   Ktor TLS server/client (WSS + GET /media & GET /playlist), ClientFsm, ClientRegistry, SignalMessage → :core
 :sync        ClockSync, SyncEngine, AudioStreamer, AudioReceiver            (standalone)
 :discovery   NsdAdvertiser, NsdDiscoverer                                   (standalone)
 
@@ -83,7 +84,7 @@ plugins, and the dependency direction is acyclic (enforced by the module graph).
 ## Tech stack
 
 - Kotlin · Jetpack Compose (Material 3, `material-icons-extended`) · Navigation Compose · Coroutines
-- WebRTC (`io.github.webrtc-sdk`) · Media3 ExoPlayer · Ktor (CIO WebSocket) · Android NSD
+- WebRTC (`io.github.webrtc-sdk`) · Media3 ExoPlayer · Ktor (Netty TLS server, CIO client) · Android NSD
 - ZXing (`com.google.zxing:core` to generate the join QR, `com.journeyapps:zxing-android-embedded`
   for the client camera scanner)
 - JUnit 4 for unit tests (e.g. `RoomCodeMatcher`)

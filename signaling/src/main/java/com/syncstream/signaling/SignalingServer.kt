@@ -7,9 +7,11 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.call
 import io.ktor.server.application.install
-import io.ktor.server.cio.CIO
 import io.ktor.server.engine.EmbeddedServer
+import io.ktor.server.engine.applicationEnvironment
 import io.ktor.server.engine.embeddedServer
+import io.ktor.server.engine.sslConnector
+import io.ktor.server.netty.Netty
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondOutputStream
@@ -17,6 +19,7 @@ import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.routing
 import io.ktor.server.websocket.WebSockets
+import io.ktor.server.websocket.WebSocketServerSession
 import io.ktor.server.websocket.webSocket
 import io.ktor.websocket.CloseReason
 import io.ktor.websocket.Frame
@@ -36,11 +39,16 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration.Companion.seconds
 
 /**
- * Ktor 3.5 embedded CIO WebSocket signaling server, run inside the master's foreground service.
+ * Ktor 3.5 embedded WebSocket signaling server, run inside the master's foreground service.
  *
+ * - Serves TLS ONLY (HTTPS/WSS on one port) via [sslConnector] with the master's pinned
+ *   self-signed certificate ([tls]); nothing listens in cleartext. The engine is Netty because
+ *   Ktor's CIO server engine cannot serve TLS connectors.
  * - One coroutine per client on the `/ws` route.
  * - PIN-gated: the first frame MUST be a [SignalMessage.Hello]; a wrong PIN yields a
- *   [SignalMessage.Bye] + socket close before any session is registered.
+ *   [SignalMessage.Bye] + socket close before any session is registered, and repeated wrong
+ *   PINs from one address trip [PinThrottle] (5 consecutive failures -> 30 s lockout answered
+ *   with a Bye that does not reveal whether the PIN was right).
  * - Reconnect: a [SignalMessage.Hello] carrying a prior `clientId` reuses that sessionId and is
  *   reported to [Callbacks.onClientHello] with `isReconnect = true` so the caller can tear down
  *   the stale PeerConnection (reclaiming its encoder slot) before the new one is built.
@@ -65,6 +73,8 @@ data class MediaPayload(
 class SignalingServer(
     private val pin: String,
     private val masterName: String,
+    /** The master's TLS identity (self-signed certificate + fingerprint) for the WSS/HTTPS port. */
+    private val tls: HostTlsConfig,
     private val registry: ClientRegistry,
     private val callbacks: Callbacks,
     private val scope: CoroutineScope,
@@ -119,6 +129,9 @@ class SignalingServer(
 
     private val outbounds = ConcurrentHashMap<String, Outbound>()
 
+    /** Per-remote-address wrong-PIN limiter for the Hello gate. */
+    private val pinThrottle = PinThrottle()
+
     @Volatile
     private var server: EmbeddedServer<*, *>? = null
 
@@ -141,9 +154,26 @@ class SignalingServer(
         }
     }
 
-    /** Binds the embedded server on [port] (0 = ephemeral) and returns the resolved bound port. */
+    /**
+     * Binds the embedded TLS server on [port] (0 = ephemeral) and returns the resolved bound
+     * port. WSS and HTTPS share the single connector; nothing is served in cleartext.
+     */
     private fun startOn(port: Int): Int {
-        val engine = embeddedServer(CIO, port = port, host = BIND_HOST) {
+        val engine = embeddedServer(
+            Netty,
+            environment = applicationEnvironment(),
+            configure = {
+                sslConnector(
+                    keyStore = tls.keyStore,
+                    keyAlias = tls.alias,
+                    keyStorePassword = { tls.password.toCharArray() },
+                    privateKeyPassword = { tls.password.toCharArray() },
+                ) {
+                    host = BIND_HOST
+                    this.port = port
+                }
+            },
+        ) {
             install(WebSockets) {
                 pingPeriodMillis = 15.seconds.inWholeMilliseconds
                 timeoutMillis = 30.seconds.inWholeMilliseconds
@@ -151,10 +181,7 @@ class SignalingServer(
             routing {
                 webSocket(ROUTE) { handleSession(this) }
                 get(PLAYLIST_ROUTE) {
-                    val reqPin = call.request.queryParameters["pin"]
-                    val reqSession = call.request.queryParameters["sessionId"]
-                    val authed = (reqPin == pin) || (reqSession != null && outbounds.containsKey(reqSession))
-                    if (!authed) {
+                    if (!authorized(call)) {
                         call.respond(HttpStatusCode.Forbidden, "bad pin")
                         return@get
                     }
@@ -162,10 +189,7 @@ class SignalingServer(
                     call.respondText(json, ContentType.Application.Json)
                 }
                 get(MEDIA_ROUTE) {
-                    val reqPin = call.request.queryParameters["pin"]
-                    val reqSession = call.request.queryParameters["sessionId"]
-                    val authed = (reqPin == pin) || (reqSession != null && outbounds.containsKey(reqSession))
-                    if (!authed) {
+                    if (!authorized(call)) {
                         call.respond(HttpStatusCode.Forbidden, "bad pin")
                         return@get
                     }
@@ -260,16 +284,36 @@ class SignalingServer(
     }
 
     /**
+     * `GET /media` / `GET /playlist` gate: the PIN in the [PIN_HEADER] header, or a session id in
+     * [SESSION_HEADER] that matches a live outbound session. Auth travels in headers, never in
+     * the URL, so it cannot leak into logs or proxies.
+     */
+    private fun authorized(call: io.ktor.server.application.ApplicationCall): Boolean {
+        val reqPin = call.request.headers[PIN_HEADER]
+        val reqSession = call.request.headers[SESSION_HEADER]
+        return (reqPin == pin) || (reqSession != null && outbounds.containsKey(reqSession))
+    }
+
+    /**
      * Handles a single client socket: PIN gate on the first frame, registration, then the
      * inbound message loop until the socket closes. Cleans up registry + outbound on exit.
      */
-    private suspend fun handleSession(session: WebSocketSession) {
+    private suspend fun handleSession(session: WebSocketServerSession) {
         var sessionId: String? = null
         var byeReason: String? = null
         try {
             val hello = awaitHello(session) ?: return
+            val remote = session.call.request.local.remoteHost
+
+            if (pinThrottle.isLocked(remote)) {
+                Log.w(TAG, "Rejecting client '${hello.deviceName}' from $remote: PIN lockout")
+                runCatching { session.send(SignalJson.encodeToString<SignalMessage>(SignalMessage.Bye(TOO_MANY))) }
+                session.close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, TOO_MANY))
+                return
+            }
 
             if (hello.pin != pin) {
+                pinThrottle.recordFailure(remote)
                 Log.w(TAG, "Rejecting client '${hello.deviceName}': bad PIN")
                 runCatching { session.send(SignalJson.encodeToString<SignalMessage>(SignalMessage.Bye(BAD_PIN))) }
                 session.close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, BAD_PIN))
@@ -286,6 +330,8 @@ class SignalingServer(
                 session.close(CloseReason(CloseReason.Codes.TRY_AGAIN_LATER, FULL))
                 return
             }
+
+            pinThrottle.recordSuccess(remote)
 
             sessionId = id
             outbounds[id] = Outbound(session)
@@ -400,6 +446,9 @@ class SignalingServer(
         const val BIND_HOST = "0.0.0.0"
         const val BAD_PIN = "bad pin"
         const val FULL = "session full"
+        const val TOO_MANY = "too many attempts"
+        const val PIN_HEADER = "X-SyncStream-Pin"
+        const val SESSION_HEADER = "X-SyncStream-Session"
         const val GRACE_MS = 500L
         const val TIMEOUT_MS = 1500L
     }

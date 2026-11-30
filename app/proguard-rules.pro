@@ -14,3 +14,14 @@
 -dontwarn java.lang.management.**
 # Ktor client engine internal classes.
 -dontwarn io.ktor.client.engine.**
+
+# Netty (Ktor server engine): reflection-heavy; keep its surface intact.
+-keep class io.netty.** { *; }
+-dontwarn io.netty.**
+
+# Strip verbose/debug/info logging from release builds; WARN and ERROR stay for field debugging.
+-assumenosideeffects class android.util.Log {
+    public static int v(...);
+    public static int d(...);
+    public static int i(...);
+}

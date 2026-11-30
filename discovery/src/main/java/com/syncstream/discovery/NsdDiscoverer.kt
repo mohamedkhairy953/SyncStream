@@ -21,6 +21,7 @@ import java.net.Inet4Address
 private const val TAG = "NsdDiscoverer"
 private const val SERVICE_TYPE = "_syncstream._tcp"
 private const val TXT_KEY_LABEL = "label"
+private const val TXT_KEY_FINGERPRINT = "fp"
 
 /** Max resolve attempts per found service before giving up (flaky resolves over SoftAP). */
 private const val MAX_RESOLVE_ATTEMPTS = 6
@@ -33,6 +34,7 @@ data class DiscoveredService(
     val host: String,       // resolved IPv4 literal
     val port: Int,
     val label: String?,     // TXT "label" value, or null if absent
+    val fingerprint: String? = null,   // TXT "fp" master certificate fingerprint, or null if absent
 )
 
 /**
@@ -234,20 +236,21 @@ class NsdDiscoverer(private val context: Context) {
             else -> inetAddress.hostAddress ?: inetAddress.toString()
         }
 
-        // Extract the TXT "label" attribute (API 21+ NsdServiceInfo.attributes).
-        val label: String? = try {
-            info.attributes[TXT_KEY_LABEL]?.let { bytes ->
-                String(bytes, Charsets.UTF_8)
+        // Extract the TXT "label" and "fp" attributes (API 21+ NsdServiceInfo.attributes).
+        val txt: (String) -> String? = { key ->
+            try {
+                info.attributes[key]?.let { bytes -> String(bytes, Charsets.UTF_8) }
+            } catch (_: Exception) {
+                null
             }
-        } catch (_: Exception) {
-            null
         }
 
         val discovered = DiscoveredService(
             serviceName = info.serviceName,
             host = ipLiteral,
             port = info.port,
-            label = label,
+            label = txt(TXT_KEY_LABEL),
+            fingerprint = txt(TXT_KEY_FINGERPRINT),
         )
 
         _services.update { current ->

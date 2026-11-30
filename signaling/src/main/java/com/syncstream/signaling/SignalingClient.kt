@@ -6,6 +6,7 @@ import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.websocket.WebSockets
 import io.ktor.client.plugins.websocket.webSocketSession
+import io.ktor.http.URLProtocol
 import io.ktor.websocket.CloseReason
 import io.ktor.websocket.Frame
 import io.ktor.websocket.WebSocketSession
@@ -16,6 +17,9 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.SSLContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -31,6 +35,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.builtins.ListSerializer
 
 /**
@@ -52,13 +57,15 @@ sealed interface ConnectionState {
 /**
  * Ktor CIO WebSocket client used by client devices to talk to the master's signaling server.
  *
- * Lifecycle: [connect] launches a supervised loop coroutine that dials `ws://host:port/ws`,
- * sends a [SignalMessage.Hello] (with the PIN and an optional prior sessionId for reconnect),
- * then pumps inbound frames into [Callbacks]. On an unexpected drop it reconnects with capped
- * exponential backoff, presenting the most recently issued sessionId so the master reclaims the
- * same encoder slot. A [SignalMessage.Bye] / PIN rejection moves to [ConnectionState.Rejected]
- * and stops the loop (no reconnect from a deliberate refusal). [disconnect] cancels the loop and
- * closes the socket.
+ * Lifecycle: [connect] launches a supervised loop coroutine that dials `wss://host:port/ws`
+ * (TLS with the master's certificate pinned by [fingerprint] via [PinnedTrustManager]; a null
+ * fingerprint — the manual `host:port:pin` path — accepts the first certificate for the process
+ * lifetime, trust-on-first-use), sends a [SignalMessage.Hello] (with the PIN and an optional
+ * prior sessionId for reconnect), then pumps inbound frames into [Callbacks]. On an unexpected
+ * drop it reconnects with capped exponential backoff, presenting the most recently issued
+ * sessionId so the master reclaims the same encoder slot. A [SignalMessage.Bye] / PIN rejection
+ * moves to [ConnectionState.Rejected] and stops the loop (no reconnect from a deliberate
+ * refusal). [disconnect] cancels the loop and closes the socket.
  *
  * All outbound sends are [Mutex]-guarded so a single writer owns the socket at a time.
  */
@@ -66,6 +73,8 @@ class SignalingClient(
     private val host: String,
     private val port: Int,
     private val pin: String,
+    /** SHA-256 hex of the master's certificate (QR `fp=` / NSD `fp`), or null for TOFU joins. */
+    private val fingerprint: String? = null,
     private val deviceName: String,
     private val callbacks: Callbacks,
     private val scope: CoroutineScope,
@@ -83,8 +92,29 @@ class SignalingClient(
     val connection: StateFlow<ConnectionState> = _connection.asStateFlow()
 
     private val client: HttpClient by lazy {
-        HttpClient(CIO) { install(WebSockets) }
+        HttpClient(CIO) {
+            install(WebSockets)
+            engine {
+                https {
+                    trustManager = PinnedTrustManager(fingerprint)
+                }
+            }
+        }
     }
+
+    /**
+     * TLS context for the `https://` media/playlist downloads, pinned the same way as the
+     * WebSocket. Ktor's CIO TLS never performs hostname verification (identity is bound by the
+     * fingerprint, not the name), and [pinnedHostnameVerifier] mirrors that for
+     * [HttpsURLConnection].
+     */
+    private val pinnedSslContext: SSLContext by lazy {
+        SSLContext.getInstance("TLS").apply {
+            init(null, arrayOf(PinnedTrustManager(fingerprint)), null)
+        }
+    }
+
+    private val pinnedHostnameVerifier = HostnameVerifier { _, _ -> true }
 
     /** Write lock guarding [activeSession]. */
     private val sendMutex = Mutex()
@@ -152,16 +182,18 @@ class SignalingClient(
         destFile: File,
         onProgress: (bytesRead: Long, totalBytes: Long) -> Unit = { _, _ -> },
     ): Boolean = withContext(Dispatchers.IO) {
-        val encodedPin = URLEncoder.encode(pin, "UTF-8")
         val encodedId = URLEncoder.encode(mediaId, "UTF-8")
-        val sessionParam = currentSessionId?.let { "&sessionId=${URLEncoder.encode(it, "UTF-8")}" } ?: ""
-        val url = URL("http://$host:$port/media?pin=$encodedPin&id=$encodedId$sessionParam")
+        val url = URL("https://$host:$port/media?id=$encodedId")
         val tmpFile = File(destFile.parentFile, "${destFile.name}.part")
         val resumeFrom = tmpFile.length().takeIf { it > 0L } ?: 0L
-        val conn = (url.openConnection() as HttpURLConnection).apply {
+        val conn = (url.openConnection() as HttpsURLConnection).apply {
+            sslSocketFactory = pinnedSslContext.socketFactory
+            hostnameVerifier = pinnedHostnameVerifier
             connectTimeout = 8_000
             readTimeout = 30_000
             requestMethod = "GET"
+            setRequestProperty(PIN_HEADER, pin)
+            currentSessionId?.let { setRequestProperty(SESSION_HEADER, it) }
             if (resumeFrom > 0L) setRequestProperty("Range", "bytes=$resumeFrom-")
         }
         try {
@@ -211,13 +243,15 @@ class SignalingClient(
      * if the request fails.
      */
     suspend fun fetchPlaylist(): List<SharedItem>? = withContext(Dispatchers.IO) {
-        val encodedPin = URLEncoder.encode(pin, "UTF-8")
-        val sessionParam = currentSessionId?.let { "&sessionId=${URLEncoder.encode(it, "UTF-8")}" } ?: ""
-        val url = URL("http://$host:$port/playlist?pin=$encodedPin$sessionParam")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
+        val url = URL("https://$host:$port/playlist")
+        val conn = (url.openConnection() as HttpsURLConnection).apply {
+            sslSocketFactory = pinnedSslContext.socketFactory
+            hostnameVerifier = pinnedHostnameVerifier
             connectTimeout = 5_000
             readTimeout = 10_000
             requestMethod = "GET"
+            setRequestProperty(PIN_HEADER, pin)
+            currentSessionId?.let { setRequestProperty(SESSION_HEADER, it) }
         }
         try {
             if (conn.responseCode != HttpURLConnection.HTTP_OK) {
@@ -289,11 +323,11 @@ class SignalingClient(
      * closes. Returns the [SessionOutcome] describing why it ended.
      */
     private suspend fun runSession(): SessionOutcome {
-        val session = client.webSocketSession(
-            host = host,
-            port = port,
-            path = ROUTE,
-        )
+        val session = withTimeoutOrNull(CONNECT_TIMEOUT_MS) {
+            client.webSocketSession(host = host, port = port, path = ROUTE) {
+                url.protocol = URLProtocol.WSS
+            }
+        } ?: return SessionOutcome.Retry("connect timeout")
         activeSession = session
         try {
             // Greet the master (carry the prior sessionId on reconnect).
@@ -359,6 +393,9 @@ class SignalingClient(
     private companion object {
         const val TAG = "SignalingClient"
         const val ROUTE = "/ws"
+        const val PIN_HEADER = "X-SyncStream-Pin"
+        const val SESSION_HEADER = "X-SyncStream-Session"
+        const val CONNECT_TIMEOUT_MS = 4_000L
         const val BASE_BACKOFF_MS = 500L
         const val MAX_BACKOFF_MS = 8_000L
         const val MAX_SHIFT = 4

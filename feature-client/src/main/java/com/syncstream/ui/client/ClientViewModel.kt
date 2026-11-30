@@ -166,13 +166,29 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
     /** The in-flight [joinWithCode] matcher, cancelled by [cancelJoin] / [joinDirect]. */
     private var joinJob: Job? = null
 
-    private val _hotspotJoin = MutableStateFlow<HotspotJoinState>(HotspotJoinState.Idle)
-    val hotspotJoin: StateFlow<HotspotJoinState> = _hotspotJoin.asStateFlow()
-
     private var hotspotConnector: HotspotConnector? = null
 
     /** Set while a hotspot-backed scan is dialing the room, so [connect] keeps the Wi-Fi binding. */
     private var joiningViaHotspot = false
+
+    private val directJoinCoordinator = DirectJoinCoordinator(
+        scope = viewModelScope,
+        connection = _connection.asStateFlow(),
+        startDial = { room, pin, viaHotspot ->
+            joiningViaHotspot = viaHotspot
+            _currentRoom.value = room
+            connect(room.host, room.port, pin, fingerprint = room.fingerprint)
+        },
+        stopDial = {
+            teardownRuntime()
+            _connection.value = ConnectionState.Disconnected
+            if (!roomEnded) _peerState.value = PeerState.NEW
+        },
+        releaseHotspot = ::releaseHotspotConnection,
+    )
+
+    val directJoin: StateFlow<DirectJoinState> get() = directJoinCoordinator.directJoin
+    val hotspotJoin: StateFlow<HotspotJoinState> get() = directJoinCoordinator.hotspotJoin
 
     // ---- Runtime objects, alive only while connected ----
     private var core: WebRtcCore? = null
@@ -205,6 +221,7 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
     /** Code entry: try [code] against [rooms] (a single chosen room, or every discovered one). */
     fun joinWithCode(code: String, rooms: List<RoomTarget>) {
         if (_joinStatus.value is JoinStatus.Trying) return
+        directJoinCoordinator.onBeforeCodeJoin()
         _joinStatus.value = JoinStatus.Trying
         joinJob = viewModelScope.launch {
             val result = RoomCodeMatcher.match(rooms) { room -> attempt(room, code) }
@@ -241,8 +258,7 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
         joinJob?.cancel()
         joinJob = null
         _joinStatus.value = JoinStatus.Idle
-        _currentRoom.value = room
-        connect(room.host, room.port, pin)
+        directJoinCoordinator.startDirect(room, pin)
     }
 
     /**
@@ -250,39 +266,49 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
      * the hotspot, then join the room. Android 10+ shows its standard Wi-Fi approval dialog.
      */
     fun joinWithHotspot(info: JoinInfo) {
-        val ssid = info.wifiSsid?.takeIf { it.isNotBlank() } ?: run {
-            _hotspotJoin.value = HotspotJoinState.Failed("This room's QR code has no hotspot details.")
-            return
+        joinJob?.cancel()
+        joinJob = null
+        _joinStatus.value = JoinStatus.Idle
+        directJoinCoordinator.startHotspot(
+            info = info,
+            isSdkSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q,
+            manualMessage = manualHotspotMessage(info),
+        ) { onResult ->
+            connectHotspotWifi(info, onResult)
         }
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            _hotspotJoin.value = HotspotJoinState.Failed(manualHotspotMessage(info))
+    }
+
+    /** Retries the last direct join (LAN QR, manual `host:port:pin`, or hotspot QR). */
+    fun retryDirectJoin() {
+        joinJob?.cancel()
+        joinJob = null
+        _joinStatus.value = JoinStatus.Idle
+        directJoinCoordinator.retry(
+            isSdkSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q,
+            manualMessageProvider = ::manualHotspotMessage,
+            connectWifi = ::connectHotspotWifi,
+        )
+    }
+
+    private fun connectHotspotWifi(info: JoinInfo, onResult: (Boolean) -> Unit) {
+        val ssid = info.wifiSsid?.takeIf { it.isNotBlank() }
+        if (ssid == null) {
+            onResult(false)
             return
         }
         val connector = hotspotConnector ?: HotspotConnector(getApplication()).also {
             hotspotConnector = it
         }
-        _hotspotJoin.value = HotspotJoinState.Connecting(ssid)
-        connector.connect(ssid, info.wifiPassphrase, info.wifiSecurity) { connected ->
-            if (connected) {
-                joiningViaHotspot = true
-                joinDirect(RoomTarget(info.host, info.port, info.host), info.pin)
-                _hotspotJoin.value = HotspotJoinState.Joined
-            } else {
-                _hotspotJoin.value = HotspotJoinState.Failed(manualHotspotMessage(info))
-            }
-        }
+        connector.connect(ssid, info.wifiPassphrase, info.wifiSecurity, onResult)
     }
 
     fun clearHotspotJoin() {
-        _hotspotJoin.value = HotspotJoinState.Idle
+        directJoinCoordinator.clearHotspotJoin()
     }
 
     /** Abandons a hotspot connection attempt (guest backed out of Scan). */
     fun cancelHotspotJoin() {
-        hotspotConnector?.disconnect()
-        hotspotConnector = null
-        joiningViaHotspot = false
-        _hotspotJoin.value = HotspotJoinState.Idle
+        directJoinCoordinator.cancelHotspot()
     }
 
     private fun manualHotspotMessage(info: JoinInfo): String {
@@ -310,7 +336,7 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
      */
     private suspend fun attempt(room: RoomTarget, code: String): AttemptResult {
         _currentRoom.value = room
-        connect(room.host, room.port, code)
+        connect(room.host, room.port, code, fingerprint = room.fingerprint)
         val outcome = withTimeoutOrNull(ATTEMPT_TIMEOUT_MS) {
             connection.first { it is ConnectionState.Connected || it is ConnectionState.Rejected }
         }
@@ -322,10 +348,18 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Builds the full client runtime and dials the master. Any prior runtime is torn down first.
-     * [previousSessionId] (or the cached [lastSessionId]) lets the master reclaim our encoder slot.
+     * Builds the full client runtime and dials the master over WSS, pinning its certificate to
+     * [fingerprint] when known (QR / NSD) and otherwise trusting it on first use for the session
+     * (manual `host:port:pin`). Any prior runtime is torn down first. [previousSessionId] (or the
+     * cached [lastSessionId]) lets the master reclaim our encoder slot.
      */
-    fun connect(host: String, port: Int, pin: String, previousSessionId: String? = null) {
+    fun connect(
+        host: String,
+        port: Int,
+        pin: String,
+        previousSessionId: String? = null,
+        fingerprint: String? = null,
+    ) {
         if (!joiningViaHotspot) releaseHotspotConnection()
         joiningViaHotspot = false
         teardownRuntime()
@@ -370,6 +404,7 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
             host = host,
             port = port,
             pin = pin,
+            fingerprint = fingerprint,
             deviceName = deviceName(),
             callbacks = signalingCallbacks(peers),
             scope = viewModelScope,
@@ -388,9 +423,9 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Tears down the live session and returns the UI to a disconnected baseline. */
     fun disconnect() {
+        directJoinCoordinator.onDisconnect()
         teardownRuntime() // also stops the signaling loop and sends a best-effort Bye
         releaseHotspotConnection()
-        _hotspotJoin.value = HotspotJoinState.Idle
         _connection.value = ConnectionState.Disconnected
         _peerState.value = PeerState.CLOSED
         _remoteVideoTrack.value = null
@@ -530,7 +565,7 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         override fun onError(t: Throwable) {
-            // Errors are reflected through connection state; nothing extra to surface here.
+            directJoinCoordinator.recordDialError(t)
         }
     }
 
@@ -811,6 +846,7 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        directJoinCoordinator.onDisconnect()
         teardownRuntime()
         releaseHotspotConnection()
         discoverer.stop()

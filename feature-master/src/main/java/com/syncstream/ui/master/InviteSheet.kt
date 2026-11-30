@@ -1,8 +1,13 @@
 package com.syncstream.ui.master
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.PersistableBundle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -27,9 +32,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.syncstream.core.JoinLink
@@ -49,15 +52,17 @@ import com.syncstream.ui.theme.SyncTextStyles
  * End room.
  *
  * [endpoint] is the master's `"ip:port"` (from `MasterViewModel.endpoint`); null while the room is
- * not live yet. When [hotspot] is active its credentials are embedded in the join QR so a guest
- * app can connect to the master's own network and join in one scan. [playing] hides the "Play for
- * everyone" button once playback has started.
+ * not live yet. [fingerprint] is the master's TLS certificate fingerprint, embedded in the join
+ * QR so guests pin the master's identity. When [hotspot] is active its credentials are also
+ * embedded in the join QR so a guest app can connect to the master's own network and join in one
+ * scan. [playing] hides the "Play for everyone" button once playback has started.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun InviteSheet(
     endpoint: String?,
     pin: String,
+    fingerprint: String?,
     guests: List<String>,
     playing: Boolean,
     hotspot: HotspotState,
@@ -71,7 +76,7 @@ internal fun InviteSheet(
     val port = remember(endpoint) { endpoint?.substringAfterLast(':', "")?.toIntOrNull() }
     val ready = host != null && port != null && pin.isNotBlank()
     val hotspotInfo = (hotspot as? HotspotState.Active)?.info
-    val joinLink = remember(host, port, pin, hotspotInfo) {
+    val joinLink = remember(host, port, pin, fingerprint, hotspotInfo) {
         if (ready) {
             JoinLink.build(
                 host = host!!,
@@ -80,6 +85,7 @@ internal fun InviteSheet(
                 wifiSsid = hotspotInfo?.ssid,
                 wifiPassphrase = hotspotInfo?.passphrase,
                 wifiSecurity = hotspotInfo?.security,
+                fingerprint = fingerprint,
             )
         } else {
             null
@@ -92,7 +98,17 @@ internal fun InviteSheet(
     var permissionDenied by remember { mutableStateOf(false) }
 
     val context = LocalContext.current
-    val clipboard = LocalClipboardManager.current
+    val copyHotspotPassword = { passphrase: String ->
+        // Marked sensitive so Android 13+ hides it from the clipboard overlay and recent apps;
+        // it is a network credential.
+        val clip = ClipData.newPlainText("SyncStream hotspot password", passphrase).apply {
+            description.extras = PersistableBundle().apply {
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            }
+        }
+        (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+            .setPrimaryClip(clip)
+    }
     val hotspotPermissions = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             listOf(Manifest.permission.NEARBY_WIFI_DEVICES)
@@ -219,7 +235,7 @@ internal fun InviteSheet(
                         if (passphrase != null) {
                             SecondaryButton(
                                 "Copy password",
-                                onClick = { clipboard.setText(AnnotatedString(passphrase)) },
+                                onClick = { copyHotspotPassword(passphrase) },
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }

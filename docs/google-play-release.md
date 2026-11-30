@@ -68,10 +68,13 @@ same network, and control playback from any device.
 
 ## Export compliance
 
-WebRTC uses standard DTLS-SRTP encryption for media. In Play Console's encryption/export
-questionnaire, answer that the app uses encryption and that it qualifies for the standard
-exemption (mass-market/authentication encryption). The local media-transfer HTTP endpoint is
-plain HTTP on the LAN only and is not an internet-facing service.
+All device-to-device transport is encrypted: signaling and media/file transfer run over TLS
+(`wss://` / `https://`) with the host's self-signed certificate pinned via the join QR and the
+NSD record, and WebRTC media/data channels use standard DTLS-SRTP. In Play Console's
+encryption/export questionnaire, answer that the app uses encryption and that it qualifies for
+the standard exemption (mass-market/authentication encryption). The TLS/DTLS endpoints are
+LAN-only and are not internet-facing services. Note: manual `host:port:code` joins trust the
+host's certificate on first use per session (documented in the privacy policy).
 
 ## Store listing copy
 

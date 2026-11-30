@@ -121,6 +121,7 @@ fun MasterPlayerScreen(
     val loop by viewModel.loop.collectAsStateWithLifecycle()
     val speed by viewModel.speed.collectAsStateWithLifecycle()
     val endpoint by viewModel.endpoint.collectAsStateWithLifecycle()
+    val fingerprint by viewModel.fingerprint.collectAsStateWithLifecycle()
     val hotspot by viewModel.hotspot.collectAsStateWithLifecycle()
 
     var showInvite by remember { mutableStateOf(false) }
@@ -443,6 +444,7 @@ fun MasterPlayerScreen(
         InviteSheet(
             endpoint = endpoint,
             pin = pin,
+            fingerprint = fingerprint,
             guests = clients.map { it.deviceName },
             playing = playback.playing || !isTimedMedia,
             hotspot = hotspot,

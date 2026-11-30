@@ -66,6 +66,10 @@ class MasterViewModel(app: Application) : AndroidViewModel(app) {
     private val _endpoint = MutableStateFlow<String?>(null)
     val endpoint: StateFlow<String?> = _endpoint.asStateFlow()
 
+    /** SHA-256 fingerprint of the host's TLS certificate (null while not hosting). */
+    private val _fingerprint = MutableStateFlow<String?>(null)
+    val fingerprint: StateFlow<String?> = _fingerprint.asStateFlow()
+
     private val _hotspot = MutableStateFlow<HotspotState>(HotspotState.Idle)
     val hotspot: StateFlow<HotspotState> = _hotspot.asStateFlow()
 
@@ -349,6 +353,7 @@ class MasterViewModel(app: Application) : AndroidViewModel(app) {
         }
         collectors += viewModelScope.launch { svc.advertise.collect { _advertise.value = it } }
         collectors += viewModelScope.launch { svc.endpoint.collect { _endpoint.value = it } }
+        collectors += viewModelScope.launch { svc.fingerprint.collect { _fingerprint.value = it } }
         collectors += viewModelScope.launch { svc.hotspot.collect { _hotspot.value = it } }
         collectors += viewModelScope.launch { svc.thermalWarning.collect { _thermalWarning.value = it } }
         collectors += viewModelScope.launch { svc.notificationsDenied.collect { _notificationsDenied.value = it } }

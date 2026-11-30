@@ -44,7 +44,7 @@ import com.syncstream.ui.theme.SyncStreamTheme
  *   hostPick                             HostPickScreen (inset-padded)
  *   masterPlayer                         MasterPlayerScreen (edge-to-edge)
  * guestGraph                             nested graph; ClientViewModel scoped to it
- *   joinCode?host={host}&port={port}&label={label}   JoinCodeScreen (inset-padded; graph start)
+ *   joinCode?host={host}&port={port}&label={label}&fp={fp}   JoinCodeScreen (inset-padded; graph start)
  *   scan                                 ScanScreen (edge-to-edge)
  *   watch                                ClientScreen (edge-to-edge)
  * ```
@@ -66,10 +66,11 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private const val JOIN_CODE_ROUTE = "joinCode?host={host}&port={port}&label={label}"
+private const val JOIN_CODE_ROUTE = "joinCode?host={host}&port={port}&label={label}&fp={fp}"
 
 private fun joinCodeRoute(room: RoomTarget) =
-    "joinCode?host=${Uri.encode(room.host)}&port=${room.port}&label=${Uri.encode(room.label)}"
+    "joinCode?host=${Uri.encode(room.host)}&port=${room.port}" +
+        "&label=${Uri.encode(room.label)}&fp=${Uri.encode(room.fingerprint ?: "")}"
 
 private fun NavController.popToHome() {
     popBackStack("home", inclusive = false)
@@ -140,13 +141,19 @@ private fun SyncStreamNavHost() {
                         navArgument("host") { type = NavType.StringType; nullable = true; defaultValue = null },
                         navArgument("port") { type = NavType.IntType; defaultValue = -1 },
                         navArgument("label") { type = NavType.StringType; nullable = true; defaultValue = null },
+                        navArgument("fp") { type = NavType.StringType; nullable = true; defaultValue = null },
                     ),
                 ) { entry ->
                     val vm = guestVm(entry)
                     val host = entry.arguments?.getString("host")
                     val port = entry.arguments?.getInt("port") ?: -1
                     val label = entry.arguments?.getString("label")
-                    val room = if (host != null && port >= 0) RoomTarget(host, port, label ?: host) else null
+                    val fingerprint = entry.arguments?.getString("fp")?.takeIf { it.isNotBlank() }
+                    val room = if (host != null && port >= 0) {
+                        RoomTarget(host, port, label ?: host, fingerprint)
+                    } else {
+                        null
+                    }
                     Box(modifier = Modifier.padding(innerPadding).consumeWindowInsets(innerPadding)) {
                         JoinCodeScreen(
                             viewModel = vm,

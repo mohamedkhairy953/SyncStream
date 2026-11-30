@@ -227,7 +227,7 @@ fun JoinCodeScreen(
             onConnect = {
                 JoinLink.parseCode(manualCode)?.let { info ->
                     showManual = false
-                    viewModel.joinDirect(RoomTarget(info.host, info.port, info.host), info.pin)
+                    viewModel.joinDirect(RoomTarget(info.host, info.port, info.host, info.fingerprint), info.pin)
                     onJoined()
                 }
             },
@@ -264,7 +264,7 @@ private fun StatusLine(busy: Boolean, result: MatchResult?) {
 
 /** Raw `host:port:pin` fallback, for networks where discovery or QR scanning doesn't work. */
 @Composable
-private fun ManualConnectDialog(
+internal fun ManualConnectDialog(
     code: String,
     onCodeChange: (String) -> Unit,
     onConnect: () -> Unit,

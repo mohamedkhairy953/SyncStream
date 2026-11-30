@@ -34,6 +34,27 @@ Recent items and preferences are stored locally on your device. There is no clou
 backup by the app. You can remove this local data by clearing the app's storage or uninstalling
 the app.
 
+## Security of local sharing
+
+SyncStream encrypts every connection between your devices:
+
+- **Signaling, playlist and file transfer** run over TLS (`wss://` / `https://`) using a
+  self-signed certificate generated on the host device and stored only in the app's private
+  storage. Guests verify the host by its certificate fingerprint, which is carried in the join
+  QR code and the room's network discovery record, so another device on the network cannot
+  impersonate the host on those paths.
+- **Video and audio streaming** use WebRTC with standard DTLS-SRTP encryption.
+- **The optional host hotspot** is a normal WPA2/WPA3 Wi-Fi network.
+
+Two honest limits, stated plainly:
+
+- The host device is a party to every share, so this is transport encryption, **not**
+  end-to-end encryption between guests.
+- A manual `host:port:code` join (used mainly on Android TV) has no channel to carry the
+  certificate fingerprint. It accepts the host's certificate on first use for that session:
+  protected against passive eavesdropping, but not against an active man-in-the-middle on an
+  untrusted network. Scanning the QR or joining a discovered room does not have this limitation.
+
 ## Sharing
 
 Media is shared only with devices you explicitly invite or join, over your local network. It is

@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.asStateFlow
 private const val TAG = "NsdAdvertiser"
 private const val SERVICE_TYPE = "_syncstream._tcp"
 private const val TXT_KEY_LABEL = "label"
+private const val TXT_KEY_FINGERPRINT = "fp"
 
 /**
  * State describing the current NSD advertisement lifecycle.
@@ -47,8 +48,10 @@ class NsdAdvertiser(private val context: Context) {
      *
      * @param port the TCP port of the Ktor signaling server
      * @param sessionLabel human-readable label carried in the `label` TXT record
+     * @param fingerprint the master's TLS certificate fingerprint carried in the `fp` TXT
+     * record, so guests that discover the room (instead of scanning its QR) can still pin TLS
      */
-    fun register(port: Int, sessionLabel: String) {
+    fun register(port: Int, sessionLabel: String, fingerprint: String? = null) {
         val currentState = _state.value
         if (currentState is AdvertiseState.Registering || currentState is AdvertiseState.Registered) {
             Log.d(TAG, "register() ignored — already in state $currentState")
@@ -62,6 +65,7 @@ class NsdAdvertiser(private val context: Context) {
             serviceType = SERVICE_TYPE
             setPort(port)
             setAttribute(TXT_KEY_LABEL, sessionLabel)
+            fingerprint?.let { setAttribute(TXT_KEY_FINGERPRINT, it) }
         }
 
         val listener = object : NsdManager.RegistrationListener {

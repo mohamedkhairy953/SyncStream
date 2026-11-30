@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -34,6 +35,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material3.CircularProgressIndicator
@@ -41,7 +43,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -69,6 +73,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.syncstream.core.JoinLink
 import com.syncstream.core.PeerState
 import com.syncstream.core.formatByteSize
 import com.syncstream.signaling.ConnectionState
@@ -102,6 +107,8 @@ private val CenterPlayIconSize = 44.dp
 private val SpinnerSize = 40.dp
 private val CenterIconSize = 56.dp
 private val DownloadBarWidth = 220.dp
+private val ErrorCardMaxWidth = 420.dp
+private val ErrorIconSize = 32.dp
 
 /**
  * Guest · Watch. Full-bleed viewer: renders the master's video track into a [SurfaceViewRenderer]
@@ -144,7 +151,12 @@ fun ClientScreen(viewModel: ClientViewModel, onLeave: () -> Unit) {
 
     val eglContext = remember { viewModel.eglContext }
     val currentRoom by viewModel.currentRoom.collectAsStateWithLifecycle()
+    val directJoin by viewModel.directJoin.collectAsStateWithLifecycle()
+    val directFailure = directJoin as? DirectJoinState.Failed
     val label = currentRoom?.label ?: "the host"
+
+    var showManual by rememberSaveable { mutableStateOf(false) }
+    var manualCode by rememberSaveable { mutableStateOf("") }
 
     val leave: () -> Unit = {
         viewModel.disconnect()
@@ -166,6 +178,7 @@ fun ClientScreen(viewModel: ClientViewModel, onLeave: () -> Unit) {
         if (connection is ConnectionState.Connected) wasConnected = true
     }
     val terminal: Pair<String, String>? = when {
+        !wasConnected && directFailure != null -> null
         connection is ConnectionState.Rejected -> {
             val reason = (connection as ConnectionState.Rejected).reason
             "Couldn't join $label" to when (RoomCodeMatcher.classifyRejection(reason)) {
@@ -173,14 +186,15 @@ fun ClientScreen(viewModel: ClientViewModel, onLeave: () -> Unit) {
                 else -> "That room is full (4 guests)."
             }
         }
-        peerState == PeerState.CLOSED -> "The host ended the room" to "The streaming session has ended."
+        (wasConnected || directJoin is DirectJoinState.Idle) && peerState == PeerState.CLOSED ->
+            "The host ended the room" to "The streaming session has ended."
         else -> null
     }
     val connected = connection is ConnectionState.Connected
 
     // Live playback controls only make sense in a live room. In a terminal state (ended / couldn't
     // join) the bars keep just the back arrow, and they never auto-hide so it stays reachable.
-    val live = terminal == null
+    val live = terminal == null && (wasConnected || directFailure == null)
 
     // ---- Overlay + first-use hint ----
     val overlay = rememberOverlayVisibility(playhead.playing && live)
@@ -405,6 +419,20 @@ fun ClientScreen(viewModel: ClientViewModel, onLeave: () -> Unit) {
         },
         centerContent = {
             when {
+                !wasConnected && directFailure != null -> DirectJoinErrorCard(
+                    failure = directFailure,
+                    onRetry = { viewModel.retryDirectJoin() },
+                    onManualConnect = {
+                        manualCode = JoinLink.buildCode(
+                            directFailure.target.room.host,
+                            directFailure.target.room.port,
+                            directFailure.target.pin,
+                        )
+                        showManual = true
+                    },
+                    onBackHome = leave,
+                )
+
                 terminal != null -> CenterMessage(
                     title = terminal.first,
                     body = terminal.second,
@@ -420,10 +448,10 @@ fun ClientScreen(viewModel: ClientViewModel, onLeave: () -> Unit) {
 
                 !connected -> CenterMessage(
                     title = "Connecting to $label…",
-                    body = null,
+                    body = currentRoom?.let { "Trying ${it.host}:${it.port}…" },
                     dim = true,
                     spinner = true,
-                )
+                ) { SecondaryButton("Cancel", onClick = leave) }
 
                 isPictured -> {
                     if (sharedBitmap == null) {
@@ -489,6 +517,20 @@ fun ClientScreen(viewModel: ClientViewModel, onLeave: () -> Unit) {
             }
         },
     )
+
+    if (showManual) {
+        ManualConnectDialog(
+            code = manualCode,
+            onCodeChange = { manualCode = it },
+            onConnect = {
+                JoinLink.parseCode(manualCode)?.let { info ->
+                    showManual = false
+                    viewModel.joinDirect(RoomTarget(info.host, info.port, info.host, info.fingerprint), info.pin)
+                }
+            },
+            onDismiss = { showManual = false },
+        )
+    }
 }
 
 /** The remote video, letterboxed/pillarboxed to its own aspect (never cropped), with optional [zoom]/[pan]. Sinks are swapped as the track changes; released on dispose. */
@@ -678,6 +720,55 @@ private fun CenterMessage(
             if (action != null) {
                 Spacer(Modifier.size(SyncSpacing.m))
                 action()
+            }
+        }
+    }
+}
+
+@Composable
+private fun DirectJoinErrorCard(
+    failure: DirectJoinState.Failed,
+    onRetry: () -> Unit,
+    onManualConnect: () -> Unit,
+    onBackHome: () -> Unit,
+) {
+    val colors = SyncTheme.colors
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(colors.scrim),
+        contentAlignment = Alignment.Center,
+    ) {
+        Surface(
+            modifier = Modifier
+                .padding(SyncSpacing.xl)
+                .widthIn(max = ErrorCardMaxWidth)
+                .fillMaxWidth(),
+            shape = MaterialTheme.shapes.large,
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp,
+        ) {
+            Column(
+                modifier = Modifier.padding(SyncSpacing.xl),
+                verticalArrangement = Arrangement.spacedBy(SyncSpacing.m),
+            ) {
+                Icon(
+                    Icons.Filled.ErrorOutline,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(ErrorIconSize),
+                )
+                Text(failure.title, style = MaterialTheme.typography.titleLarge)
+                Text(
+                    failure.message,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                PrimaryButton("Retry", onClick = onRetry, modifier = Modifier.fillMaxWidth())
+                SecondaryButton("Connect manually", onClick = onManualConnect, modifier = Modifier.fillMaxWidth())
+                TextButton(onClick = onBackHome, modifier = Modifier.fillMaxWidth()) {
+                    Text("Back to home")
+                }
             }
         }
     }

@@ -51,7 +51,8 @@ class NearbyRoomsViewModel(app: Application) : AndroidViewModel(app) {
 }
 
 /** Maps a discovered master to a dialable room, labelled by its TXT label (or service name). */
-internal fun DiscoveredService.toRoomTarget() = RoomTarget(host, port, label ?: serviceName)
+internal fun DiscoveredService.toRoomTarget() =
+    RoomTarget(host, port, label ?: serviceName, fingerprint)
 
 /** Home's live "Rooms nearby" list. Starts discovery while composed and visible (LifecycleStartEffect). */
 @Composable

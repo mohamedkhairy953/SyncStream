@@ -61,6 +61,7 @@ fun HostPickScreen(
 ) {
     val pin by viewModel.pin.collectAsStateWithLifecycle()
     val endpoint by viewModel.endpoint.collectAsStateWithLifecycle()
+    val fingerprint by viewModel.fingerprint.collectAsStateWithLifecycle()
     val hotspot by viewModel.hotspot.collectAsStateWithLifecycle()
     val clients by viewModel.clients.collectAsStateWithLifecycle()
     val thermalWarning by viewModel.thermalWarning.collectAsStateWithLifecycle()
@@ -200,6 +201,7 @@ fun HostPickScreen(
         InviteSheet(
             endpoint = endpoint,
             pin = pin,
+            fingerprint = fingerprint,
             guests = clients.map { it.deviceName },
             // No video is chosen yet, so there is nothing to "Play for everyone".
             playing = true,

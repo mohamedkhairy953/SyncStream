@@ -14,10 +14,15 @@ dependencies {
     api(libs.ktor.server.websockets)
     api(libs.ktor.client.websockets)
     implementation(libs.ktor.server.core)
-    implementation(libs.ktor.server.cio)
+    // Netty, not CIO: the CIO server engine cannot serve TLS connectors, and the signaling
+    // server must be HTTPS/WSS only.
+    implementation(libs.ktor.server.netty)
     implementation(libs.ktor.client.core)
     implementation(libs.ktor.client.cio)
+    implementation(libs.ktor.network.tls.certificates)
 
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.android)
+
+    testImplementation(libs.junit)
 }

@@ -116,9 +116,12 @@ fun ScanScreen(viewModel: ClientViewModel, onJoined: () -> Unit, onBack: () -> U
     }
 
     val hotspotJoin by viewModel.hotspotJoin.collectAsStateWithLifecycle()
+    val directJoin by viewModel.directJoin.collectAsStateWithLifecycle()
     var lastInfo by remember { mutableStateOf<JoinInfo?>(null) }
     var manualError by remember { mutableStateOf<String?>(null) }
     var pendingInfo by remember { mutableStateOf<JoinInfo?>(null) }
+    var showManual by remember { mutableStateOf(false) }
+    var manualCode by remember { mutableStateOf("") }
 
     val wifiPermission = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -169,7 +172,7 @@ fun ScanScreen(viewModel: ClientViewModel, onJoined: () -> Unit, onBack: () -> U
             lastInfo = info
             manualError = null
             if (info.wifiSsid.isNullOrBlank()) {
-                viewModel.joinDirect(RoomTarget(info.host, info.port, info.host), info.pin)
+                viewModel.joinDirect(RoomTarget(info.host, info.port, info.host, info.fingerprint), info.pin)
                 onJoined()
             } else {
                 attemptHotspot(info)
@@ -190,36 +193,76 @@ fun ScanScreen(viewModel: ClientViewModel, onJoined: () -> Unit, onBack: () -> U
     }
     BackHandler(onBack = close)
 
+    val openManualDialog = {
+        manualCode = lastInfo?.let { JoinLink.buildCode(it.host, it.port, it.pin) } ?: ""
+        showManual = true
+    }
+
     if (hasCameraPermission) {
         val overlay: @Composable BoxScope.() -> Unit = {
             when (val state = hotspotJoin) {
-                is HotspotJoinState.Connecting -> ScanStatusCard(
-                    title = "Connecting to hotspot",
-                    body = "Joining \"${state.ssid}\". Approve the Wi-Fi prompt if Android shows one.",
-                    busy = true,
-                    onBack = close,
-                )
-                is HotspotJoinState.Failed -> ScanStatusCard(
-                    title = "Couldn't auto-connect",
-                    body = state.message,
-                    busy = false,
-                    primaryText = "Try again",
-                    onPrimary = { lastInfo?.let(::attemptHotspot) ?: close() },
-                    onBack = close,
-                )
+                is HotspotJoinState.Connecting -> {
+                    val dialingRoom =
+                        (directJoin as? DirectJoinState.Connecting)?.stage ==
+                            DirectJoinState.Connecting.Stage.DialingRoom
+                    val roomEndpoint = lastInfo?.let { "${it.host}:${it.port}" } ?: "the room"
+                    ScanStatusCard(
+                        title = if (dialingRoom) "Joining room" else "Connecting to hotspot",
+                        body = if (dialingRoom) {
+                            "Connected to \"${state.ssid}\". Checking $roomEndpoint…"
+                        } else {
+                            "Joining \"${state.ssid}\". Approve the Wi-Fi prompt if Android shows one."
+                        },
+                        busy = true,
+                        backText = "Cancel",
+                        onBack = close,
+                    )
+                }
+                is HotspotJoinState.Failed -> {
+                    val failedTitle = (directJoin as? DirectJoinState.Failed)?.title ?: "Couldn't auto-connect"
+                    ScanStatusCard(
+                        title = failedTitle,
+                        body = state.message,
+                        busy = false,
+                        primaryText = "Try again",
+                        onPrimary = { lastInfo?.let(::attemptHotspot) ?: close() },
+                        secondaryText = if (lastInfo != null) "Connect manually" else null,
+                        onSecondary = openManualDialog,
+                        backText = "Back to home",
+                        onBack = close,
+                    )
+                }
                 else -> if (manualError != null) {
                     ScanStatusCard(
                         title = "Connect manually",
                         body = manualError.orEmpty(),
                         busy = false,
                         primaryText = "Try again",
-                        onPrimary = { lastInfo?.let(::attemptHotspot) },
+                        onPrimary = { lastInfo?.let(::attemptHotspot) ?: close() },
+                        secondaryText = if (lastInfo != null) "Connect manually" else null,
+                        onSecondary = openManualDialog,
+                        backText = "Back to home",
                         onBack = close,
                     )
                 }
             }
         }
         FullScreenScanner(onResult = join, onClose = close, overlay = overlay)
+        if (showManual) {
+            ManualConnectDialog(
+                code = manualCode,
+                onCodeChange = { manualCode = it },
+                onConnect = {
+                    JoinLink.parseCode(manualCode)?.let { info ->
+                        showManual = false
+                        viewModel.clearHotspotJoin()
+                        viewModel.joinDirect(RoomTarget(info.host, info.port, info.host, info.fingerprint), info.pin)
+                        onJoined()
+                    }
+                },
+                onDismiss = { showManual = false },
+            )
+        }
     } else {
         // Waiting on the permission dialog: keep the camera-black backdrop rather than flashing UI.
         Box(Modifier.fillMaxSize().background(Color.Black))
@@ -233,6 +276,9 @@ private fun BoxScope.ScanStatusCard(
     busy: Boolean,
     primaryText: String? = null,
     onPrimary: () -> Unit = {},
+    secondaryText: String? = null,
+    onSecondary: () -> Unit = {},
+    backText: String = "Back",
     onBack: () -> Unit,
 ) {
     Surface(
@@ -260,7 +306,10 @@ private fun BoxScope.ScanStatusCard(
             if (primaryText != null) {
                 PrimaryButton(primaryText, onPrimary, Modifier.fillMaxWidth())
             }
-            SecondaryButton("Back", onBack, Modifier.fillMaxWidth())
+            if (secondaryText != null) {
+                SecondaryButton(secondaryText, onSecondary, Modifier.fillMaxWidth())
+            }
+            SecondaryButton(backText, onBack, Modifier.fillMaxWidth())
         }
     }
 }
