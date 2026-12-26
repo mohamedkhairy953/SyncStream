@@ -303,6 +303,8 @@ suspend fun sendIce(sdpMid: String?, sdpMLineIndex: Int, candidate: String)
 // (64 KB chunks on Dispatchers.IO, never in RAM). onProgress(bytesRead, totalBytes /* -1
 // unknown */). A leftover destFile.part is resumed with a
 // Range request (206) or restarted (200). True once the whole payload is in destFile.
+suspend fun downloadMediaResult(mediaId: String, destFile: File,
+    onProgress: (bytesRead: Long, totalBytes: Long) -> Unit = { _, _ -> }): MediaDownloadResult
 suspend fun downloadMedia(mediaId: String, destFile: File,
     onProgress: (bytesRead: Long, totalBytes: Long) -> Unit = { _, _ -> }): Boolean
 suspend fun fetchPlaylist(): List<SharedItem>?   // GET /playlist, same header auth
@@ -1001,6 +1003,7 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
     val sharedBitmap: StateFlow<Bitmap?>      // decoded photo or rendered current PDF page
     val mediaDownloading: StateFlow<Boolean>
     val mediaProgress: StateFlow<Float>       // 0..1 while downloading; -1 when the size is unknown
+    val mediaDownloadError: StateFlow<MediaDownloadError?>  // non-null when download failed & halted for user retry
     val sharedFile: StateFlow<File?>          // the received file (kind "file"), null until complete
     val saveState: StateFlow<SaveState>       // Idle | Saving | Saved(name) | Failed
 
@@ -1019,6 +1022,7 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
     fun showItem(index: Int); fun nextItem(); fun previousItem()  // ItemReq to the host
     fun saveSharedFile()                      // API 29+: MediaStore.Downloads insert (no permission)
     fun saveSharedFileTo(target: Uri)         // < 29: copy into a SAF-created document
+    fun retryMediaDownload()                  // manually re-attempt failed discrete item download
 }
 ```
 The session holds a `MulticastLock` during `connect` so the master's `.local` host ICE candidates

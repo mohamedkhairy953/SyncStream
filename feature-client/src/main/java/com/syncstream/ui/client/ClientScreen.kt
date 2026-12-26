@@ -131,6 +131,7 @@ fun ClientScreen(viewModel: ClientViewModel, onLeave: () -> Unit) {
     val sharedBitmap by viewModel.sharedBitmap.collectAsStateWithLifecycle()
     val mediaDownloading by viewModel.mediaDownloading.collectAsStateWithLifecycle()
     val mediaProgress by viewModel.mediaProgress.collectAsStateWithLifecycle()
+    val mediaDownloadError by viewModel.mediaDownloadError.collectAsStateWithLifecycle()
     val sharedFile by viewModel.sharedFile.collectAsStateWithLifecycle()
     val saveState by viewModel.saveState.collectAsStateWithLifecycle()
     val isTimedMedia = MediaKinds.isTimed(playhead.mediaKind)
@@ -456,46 +457,64 @@ fun ClientScreen(viewModel: ClientViewModel, onLeave: () -> Unit) {
                 isPictured -> {
                     if (sharedBitmap == null) {
                         val noun = MediaKinds.noun(playhead.mediaKind)
-                        CenterMessage(
-                            title = playhead.mediaTitle ?: "Loading $noun…",
-                            body = if (mediaDownloading) "Receiving the full-quality $noun from $label…" else "Waiting for the $noun…",
-                            dim = false,
-                            spinner = mediaDownloading,
-                        ) { DownloadBar(mediaDownloading, mediaProgress) }
+                        val downloadErr = mediaDownloadError
+                        if (downloadErr != null) {
+                            CenterMessage(
+                                title = playhead.mediaTitle ?: "Couldn't load $noun",
+                                body = downloadErr.message,
+                                dim = false,
+                                icon = Icons.Filled.ErrorOutline,
+                            ) { PrimaryButton("Retry", onClick = { viewModel.retryMediaDownload() }) }
+                        } else {
+                            CenterMessage(
+                                title = playhead.mediaTitle ?: "Loading $noun…",
+                                body = if (mediaDownloading) "Receiving the full-quality $noun from $label…" else "Waiting for the $noun…",
+                                dim = false,
+                                spinner = mediaDownloading,
+                            ) { DownloadBar(mediaDownloading, mediaProgress) }
+                        }
                     }
                 }
 
-                playhead.mediaKind == MediaKinds.FILE -> CenterMessage(
-                    title = playhead.mediaTitle ?: "Shared file",
-                    body = when {
-                        sharedFile != null -> "${formatByteSize(playhead.mediaSize)} · received from $label"
-                        mediaDownloading -> "${formatByteSize(playhead.mediaSize)} · receiving from $label…"
-                        else -> "${formatByteSize(playhead.mediaSize)} · waiting for $label"
-                    },
-                    dim = false,
-                    icon = MediaKinds.icon(MediaKinds.FILE),
-                ) {
-                    when {
-                        sharedFile == null -> DownloadBar(mediaDownloading, mediaProgress)
-                        saveState is SaveState.Saving -> CircularProgressIndicator(
-                            color = SyncTheme.colors.onScrim,
-                            modifier = Modifier.size(SpinnerSize),
-                        )
-                        saveState is SaveState.Saved -> StatusPill(
-                            "Saved to Downloads",
-                            tone = StatusTone.Success,
-                            icon = Icons.Filled.Check,
-                        )
-                        else -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            if (saveState is SaveState.Failed) {
-                                Text(
-                                    "Couldn't save the file",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = SyncTheme.colors.onScrimMuted,
-                                )
-                                Spacer(Modifier.size(SyncSpacing.s))
+                playhead.mediaKind == MediaKinds.FILE -> {
+                    val downloadErr = mediaDownloadError
+                    CenterMessage(
+                        title = playhead.mediaTitle ?: "Shared file",
+                        body = when {
+                            sharedFile != null -> "${formatByteSize(playhead.mediaSize)} · received from $label"
+                            downloadErr != null -> downloadErr.message
+                            mediaDownloading -> "${formatByteSize(playhead.mediaSize)} · receiving from $label…"
+                            else -> "${formatByteSize(playhead.mediaSize)} · waiting for $label"
+                        },
+                        dim = false,
+                        icon = if (sharedFile == null && downloadErr != null) Icons.Filled.ErrorOutline else MediaKinds.icon(MediaKinds.FILE),
+                    ) {
+                        when {
+                            sharedFile == null && downloadErr != null -> PrimaryButton(
+                                "Retry",
+                                onClick = { viewModel.retryMediaDownload() },
+                            )
+                            sharedFile == null -> DownloadBar(mediaDownloading, mediaProgress)
+                            saveState is SaveState.Saving -> CircularProgressIndicator(
+                                color = SyncTheme.colors.onScrim,
+                                modifier = Modifier.size(SpinnerSize),
+                            )
+                            saveState is SaveState.Saved -> StatusPill(
+                                "Saved to Downloads",
+                                tone = StatusTone.Success,
+                                icon = Icons.Filled.Check,
+                            )
+                            else -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                if (saveState is SaveState.Failed) {
+                                    Text(
+                                        "Couldn't save the file",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = SyncTheme.colors.onScrimMuted,
+                                    )
+                                    Spacer(Modifier.size(SyncSpacing.s))
+                                }
+                                PrimaryButton("Save to device", onClick = saveFile, icon = Icons.Filled.Download)
                             }
-                            PrimaryButton("Save to device", onClick = saveFile, icon = Icons.Filled.Download)
                         }
                     }
                 }

@@ -41,8 +41,9 @@ devices (the **clients**), keeping every screen's playhead and audio frame-align
 - **Other content** — the heartbeat names what the room is showing (`mediaKind`: video, audio,
   image, pdf or file, plus a title, a payload id, the PDF page, the size, the playlist index/count/version,
   and whether a photo slideshow is active). Photos, PDFs and files are *not* re-encoded through the
-  video   pipeline: guests fetch the original from the master's own **HTTPS** endpoint (`GET /media?id=` on
-  the signaling port, PIN-gated via a request header, resumable with `Range`) and render it
+  video pipeline: guests fetch the original from the master's own **HTTPS** endpoint (`GET /media?id=` on
+  the signaling port, PIN-gated via a request header, resumable with `Range`, with stale `.part`
+  cleanup on HTTP 416/200, bounded retry backoff, and an explicit **Retry** button on failure) and render it
   locally, prefetching the next
   item in a playlist (`GET /playlist`) while evicting stale cached items. Audio reuses the PCM channel
   with no video track; a PDF page flip is a `ShowPage` command on `cmd` and a playlist item switch is

@@ -25,6 +25,7 @@ import com.syncstream.signaling.ConnectionState
 import com.syncstream.core.PeerState
 import com.syncstream.core.SharedItem
 import com.syncstream.core.renderPdfPage
+import com.syncstream.signaling.MediaDownloadResult
 import com.syncstream.signaling.SignalingClient
 import com.syncstream.sync.ClockSync
 import com.syncstream.sync.PlayheadInfo
@@ -132,6 +133,10 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
     /** Download progress 0..1 while [mediaDownloading] (-1 when the host didn't send a size). */
     private val _mediaProgress = MutableStateFlow(0f)
     val mediaProgress: StateFlow<Float> = _mediaProgress.asStateFlow()
+
+    /** Non-null when downloading the active discrete item failed and halted for user retry. */
+    private val _mediaDownloadError = MutableStateFlow<MediaDownloadError?>(null)
+    val mediaDownloadError: StateFlow<MediaDownloadError?> = _mediaDownloadError.asStateFlow()
 
     /** The fully received file when the host shares a generic file; null until it has arrived. */
     private val _sharedFile = MutableStateFlow<File?>(null)
@@ -640,6 +645,17 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Re-attempts downloading the currently presented discrete item after a failure. */
+    fun retryMediaDownload() {
+        val ph = _playhead.value
+        val discrete = ph.mediaKind == "image" || ph.mediaKind == "pdf" || ph.mediaKind == "file"
+        val id = ph.mediaId ?: return
+        if (!discrete) return
+        mediaDownloadJob?.cancel()
+        loadedMediaId = id
+        startDiscreteMediaDownload(id, ph.mediaKind)
+    }
+
     /**
      * Folds the heartbeat's presentation fields into the discrete-media state: a new image/pdf/
      * file id starts a download from the host (cached per id under cacheDir), a PDF page change
@@ -669,7 +685,8 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
         }
         val id = ph.mediaId ?: return
         if (id == loadedMediaId) {
-            // Same item: only a PDF page flip needs work, and only once it has been downloaded.
+            // Same item: never re-trigger a failed download on the 1 Hz heartbeat; only handle
+            // PDF page flips once the document has been downloaded.
             if (ph.mediaKind == "pdf" && pdfRenderer != null && ph.mediaPage != renderedPage) {
                 renderJob?.cancel()
                 renderJob = viewModelScope.launch { renderSharedPdfPage(ph.mediaPage) }
@@ -678,21 +695,34 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
         }
         resetDiscreteMedia()
         loadedMediaId = id
+        startDiscreteMediaDownload(id, ph.mediaKind)
+    }
+
+    private fun startDiscreteMediaDownload(id: String, mediaKind: String) {
         mediaDownloadJob = viewModelScope.launch {
+            _mediaDownloadError.value = null
             _mediaDownloading.value = true
             _mediaProgress.value = 0f
             val dest = File(getApplication<Application>().cacheDir, "shared_$id")
             val cached = dest.exists() && dest.length() > 0L
-            val ok = cached || signaling?.downloadMedia(id, dest) { read, total ->
-                _mediaProgress.value = if (total > 0L) (read.toFloat() / total).coerceIn(0f, 1f) else -1f
-            } == true
-            if (!ok || !dest.exists()) {
-                loadedMediaId = null
+            val result = if (cached) {
+                MediaDownloadResult.Success
+            } else {
+                downloadWithBoundedRetry {
+                    signaling?.downloadMediaResult(id, dest) { read, total ->
+                        _mediaProgress.value = if (total > 0L) (read.toFloat() / total).coerceIn(0f, 1f) else -1f
+                    } ?: MediaDownloadResult.TransientFailure(reason = "Not connected to host")
+                }
+            }
+            if (result !is MediaDownloadResult.Success || !dest.exists()) {
+                // Keep loadedMediaId set so 1 Hz heartbeats do not re-trigger the failed download;
+                // the user can explicitly retry via retryMediaDownload().
                 _mediaDownloading.value = false
+                _mediaDownloadError.value = result.toDownloadError()
                 return@launch
             }
             _mediaProgress.value = 1f
-            when (ph.mediaKind) {
+            when (mediaKind) {
                 "image" -> _sharedBitmap.value = decodeSampledFile(dest)
                 "pdf" -> if (openSharedPdf(dest)) renderSharedPdfPage(_playhead.value.mediaPage)
                 "file" -> _sharedFile.value = dest
@@ -708,7 +738,7 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun maybePrefetchNext(ph: PlayheadInfo) {
         val isStreamingVideo = ph.mediaKind == "video"
-        if (isStreamingVideo || _mediaDownloading.value) return
+        if (isStreamingVideo || _mediaDownloading.value || _mediaDownloadError.value != null) return
         val nextItem = _playlist.value.getOrNull(ph.itemIndex + 1) ?: return
         val nextDiscrete = nextItem.kind == "image" || nextItem.kind == "pdf" || nextItem.kind == "file"
         if (!nextDiscrete) return
@@ -716,7 +746,7 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
         if (dest.exists() && dest.length() > 0L) return
         if (prefetchJob?.isActive == true) return
         prefetchJob = viewModelScope.launch {
-            signaling?.downloadMedia(nextItem.id, dest)
+            signaling?.downloadMediaResult(nextItem.id, dest)
         }
     }
 
@@ -753,6 +783,7 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
         _saveState.value = SaveState.Idle
         _mediaDownloading.value = false
         _mediaProgress.value = 0f
+        _mediaDownloadError.value = null
     }
 
     private suspend fun decodeSampledFile(file: File): Bitmap? = withContext(Dispatchers.IO) {

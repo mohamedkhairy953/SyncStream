@@ -174,69 +174,53 @@ class SignalingClient(
      * [onProgress] with `(bytesRead, totalBytes)` as chunks arrive (`totalBytes` is -1 when the
      * master doesn't know the size). Streams in 64 KB blocks on [Dispatchers.IO] without
      * buffering the file in RAM. A leftover `.part` from an interrupted transfer is resumed with a
-     * `Range` request when the master honours it (HTTP 206), otherwise restarted. Returns true
-     * once the whole payload is in [destFile].
+     * `Range` request when the master honours it (HTTP 206); on HTTP 416 or HTTP 200 full restart,
+     * the stale `.part` is deleted before downloading from byte 0. Returns a structured
+     * [MediaDownloadResult] distinguishing permanent vs. transient failures.
      */
+    suspend fun downloadMediaResult(
+        mediaId: String,
+        destFile: File,
+        onProgress: (bytesRead: Long, totalBytes: Long) -> Unit = { _, _ -> },
+    ): MediaDownloadResult = withContext(Dispatchers.IO) {
+        val encodedId = URLEncoder.encode(mediaId, "UTF-8")
+        val url = URL("https://$host:$port/media?id=$encodedId")
+        val result = MediaDownloader.download(
+            destFile = destFile,
+            onProgress = onProgress,
+            openRequest = { resumeFrom ->
+                val conn = (url.openConnection() as HttpsURLConnection).apply {
+                    sslSocketFactory = pinnedSslContext.socketFactory
+                    hostnameVerifier = pinnedHostnameVerifier
+                    connectTimeout = 8_000
+                    readTimeout = 30_000
+                    requestMethod = "GET"
+                    setRequestProperty(PIN_HEADER, pin)
+                    currentSessionId?.let { setRequestProperty(SESSION_HEADER, it) }
+                    if (resumeFrom > 0L) setRequestProperty("Range", "bytes=$resumeFrom-")
+                }
+                object : MediaHttpResponse {
+                    override val responseCode: Int get() = conn.responseCode
+                    override val contentLengthLong: Long get() = conn.contentLengthLong
+                    override fun openInputStream() = conn.inputStream
+                    override fun close() {
+                        runCatching { conn.disconnect() }
+                    }
+                }
+            },
+        )
+        if (result !is MediaDownloadResult.Success) {
+            Log.w(TAG, "downloadMedia($mediaId) failed: $result")
+        }
+        result
+    }
+
+    /** Convenience wrapper returning true iff [downloadMediaResult] succeeded. */
     suspend fun downloadMedia(
         mediaId: String,
         destFile: File,
         onProgress: (bytesRead: Long, totalBytes: Long) -> Unit = { _, _ -> },
-    ): Boolean = withContext(Dispatchers.IO) {
-        val encodedId = URLEncoder.encode(mediaId, "UTF-8")
-        val url = URL("https://$host:$port/media?id=$encodedId")
-        val tmpFile = File(destFile.parentFile, "${destFile.name}.part")
-        val resumeFrom = tmpFile.length().takeIf { it > 0L } ?: 0L
-        val conn = (url.openConnection() as HttpsURLConnection).apply {
-            sslSocketFactory = pinnedSslContext.socketFactory
-            hostnameVerifier = pinnedHostnameVerifier
-            connectTimeout = 8_000
-            readTimeout = 30_000
-            requestMethod = "GET"
-            setRequestProperty(PIN_HEADER, pin)
-            currentSessionId?.let { setRequestProperty(SESSION_HEADER, it) }
-            if (resumeFrom > 0L) setRequestProperty("Range", "bytes=$resumeFrom-")
-        }
-        try {
-            val code = conn.responseCode
-            val resumed = code == HttpURLConnection.HTTP_PARTIAL
-            if (code != HttpURLConnection.HTTP_OK && !resumed) {
-                Log.w(TAG, "downloadMedia($mediaId) HTTP $code")
-                return@withContext false
-            }
-            val offset = if (resumed) resumeFrom else 0L
-            val remaining = conn.contentLengthLong
-            val total = if (remaining < 0L) -1L else offset + remaining
-            conn.inputStream.use { input ->
-                java.io.FileOutputStream(tmpFile, /* append = */ resumed).use { output ->
-                    val buf = ByteArray(64 * 1024)
-                    var downloaded = offset
-                    onProgress(downloaded, total)
-                    while (true) {
-                        ensureActive()
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        output.write(buf, 0, n)
-                        downloaded += n
-                        onProgress(downloaded, total)
-                    }
-                    output.flush()
-                    if (total >= 0L && downloaded != total) {
-                        Log.w(TAG, "downloadMedia($mediaId) short read $downloaded/$total")
-                        return@withContext false
-                    }
-                }
-            }
-            if (destFile.exists()) destFile.delete()
-            tmpFile.renameTo(destFile)
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            Log.w(TAG, "downloadMedia($mediaId) failed", t)
-            false
-        } finally {
-            runCatching { conn.disconnect() }
-        }
-    }
+    ): Boolean = downloadMediaResult(mediaId, destFile, onProgress) is MediaDownloadResult.Success
 
     /**
      * Fetches the master's current playlist (`GET /playlist`) as a list of [SharedItem]s, or null

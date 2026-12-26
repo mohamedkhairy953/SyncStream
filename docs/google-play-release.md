@@ -7,7 +7,7 @@
 - **Deobfuscation file:** `app/build/outputs/mapping/release/mapping.txt`
 - **Upload key:** `app/syncstream-release.keystore` + `keystore.properties` (both gitignored)
 - **Store assets:** `docs/store/` (512×512 32-bit icon, feature graphic, TV banner)
-- `versionCode 1`, `versionName 1.0.0` in `app/build.gradle.kts`; target SDK 36.
+- `versionCode 3`, `versionName 1.0.0` in `app/build.gradle.kts`; target SDK 36.
 
 ## Before uploading
 
